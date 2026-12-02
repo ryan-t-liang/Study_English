@@ -35,7 +35,12 @@ export function beijingWeekStart(value = beijingDate()) {
   const weekday = new Date(Date.UTC(year, month - 1, day)).getUTCDay();
   return shiftBeijingDate(value, -((weekday + 6) % 7));
 }
+export function beijingWeekEnd(value = beijingDate()) { return shiftBeijingDate(beijingWeekStart(value), 6); }
 export function beijingMonthStart(value = beijingDate()) { return `${value.slice(0, 7)}-01`; }
+export function beijingMonthEnd(value = beijingDate()) {
+  const [year, month] = value.split("-").map(Number);
+  return new Date(Date.UTC(year, month, 0)).toISOString().slice(0, 10);
+}
 export function formatBeijing(value: Date | string, options: Intl.DateTimeFormatOptions) {
   return new Intl.DateTimeFormat("zh-CN", { ...options, timeZone: BEIJING_TIME_ZONE }).format(value instanceof Date ? value : new Date(value));
 }

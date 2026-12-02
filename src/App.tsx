@@ -26,7 +26,7 @@ import {
 import { api } from "./lib/api";
 import { t } from "./lib/i18n";
 import { createCsv } from "./lib/csv";
-import { beijingDate, beijingDateTimeInput, beijingDayStart, beijingMonthStart, beijingWeekStart, formatBeijing, formatBeijingCsv, nextBeijingDayStart, parseBeijingDateTime, shiftBeijingDate } from "./lib/beijing-time";
+import { beijingDate, beijingDateTimeInput, beijingDayStart, beijingMonthEnd, beijingMonthStart, beijingWeekEnd, beijingWeekStart, formatBeijing, formatBeijingCsv, nextBeijingDayStart, parseBeijingDateTime, shiftBeijingDate } from "./lib/beijing-time";
 import { duration, formatDuration } from "./lib/time";
 import type { Dashboard, Entry, Project, ReportData, Running, Task } from "./types";
 
@@ -1128,8 +1128,8 @@ function reportDateBounds(
   if (range === "custom") return { from: customFrom, to: customTo };
   const to = beijingDate();
   if (range === "day") return { from: to, to };
-  if (range === "month") return { from: beijingMonthStart(to), to };
-  return { from: beijingWeekStart(to), to };
+  if (range === "month") return { from: beijingMonthStart(to), to: beijingMonthEnd(to) };
+  return { from: beijingWeekStart(to), to: beijingWeekEnd(to) };
 }
 function downloadCsv(header: string[], rows: string[][], filename: string) {
   const csv = createCsv(header, rows);
