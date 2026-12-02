@@ -33,6 +33,23 @@ export const api = {
   }) => request("/api/tasks", { method: "POST", body: JSON.stringify(body) }),
   start: (id: string) => request(`/api/tasks/${id}/start`, { method: "POST" }),
   stop: () => request("/api/timer/stop", { method: "POST" }),
-  complete: (id: string) =>
-    request(`/api/tasks/${id}/complete`, { method: "POST" }),
+  updateProject: (id: string, body: Record<string, unknown>) =>
+    request(`/api/projects/${id}`, {
+      method: "PATCH",
+      body: JSON.stringify(body),
+    }),
+  updateTask: (id: string, body: Record<string, unknown>) =>
+    request(`/api/tasks/${id}`, {
+      method: "PATCH",
+      body: JSON.stringify(body),
+    }),
+  createEntry: (body: Record<string, unknown>) =>
+    request("/api/entries", { method: "POST", body: JSON.stringify(body) }),
+  updateEntry: (id: string, body: Record<string, unknown>) =>
+    request(`/api/entries/${id}`, {
+      method: "PATCH",
+      body: JSON.stringify(body),
+    }),
+  deleteEntry: (id: string) =>
+    request(`/api/entries/${id}`, { method: "DELETE" }),
 };
