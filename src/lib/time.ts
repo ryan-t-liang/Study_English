@@ -14,6 +14,16 @@ export function duration(entry: Entry, now = Date.now()) {
     ),
   );
 }
-export function dayKey(d: Date) {
-  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+export function entryOverlapSeconds(
+  entry: Entry,
+  rangeStart: number,
+  rangeEnd: number,
+  now = Date.now(),
+) {
+  const start = new Date(entry.startedAt).getTime();
+  const end = entry.endedAt ? new Date(entry.endedAt).getTime() : now;
+  return Math.max(
+    0,
+    Math.floor((Math.min(end, rangeEnd) - Math.max(start, rangeStart)) / 1000),
+  );
 }

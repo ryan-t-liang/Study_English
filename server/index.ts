@@ -17,7 +17,6 @@ const bodySchema = z.record(z.string(), z.unknown());
 function send(res: ServerResponse, status: number, data: unknown) {
   res.writeHead(status, {
     "content-type": "application/json; charset=utf-8",
-    "access-control-allow-origin": "http://127.0.0.1:1420",
     "access-control-allow-headers": "content-type,x-time-tracker-user",
     "access-control-allow-methods": "GET,POST,PATCH,DELETE,OPTIONS",
   });
@@ -47,17 +46,43 @@ async function route(req: IncomingMessage, res: ServerResponse) {
   if (url.pathname === "/api/dashboard" && req.method === "GET") {
     const [projects, running, today] = await Promise.all([
       pool.query(
-        `SELECT p.id,p.name,p.description,p.color,p.status,
-        COALESCE(json_agg(json_build_object('id',t.id,'name',t.name,'description',t.description,'status',t.status,'todaySeconds',COALESCE(s.seconds,0),'totalSeconds',COALESCE(a.seconds,0)) ORDER BY t.created_at) FILTER (WHERE t.id IS NOT NULL),'[]') tasks
-        FROM time_tracker.projects p LEFT JOIN time_tracker.tasks t ON t.project_id=p.id AND t.owner_id=p.owner_id
-        LEFT JOIN LATERAL (SELECT SUM(EXTRACT(EPOCH FROM (LEAST(COALESCE(e.ended_at,now()),date_trunc('day',now() AT TIME ZONE u.timezone)+interval '1 day') AT TIME ZONE u.timezone)-GREATEST(e.started_at,date_trunc('day',now() AT TIME ZONE u.timezone) AT TIME ZONE u.timezone)))::int seconds FROM time_tracker.time_entries e JOIN time_tracker.users u ON u.id=e.user_id WHERE e.task_id=t.id AND e.user_id=$1 AND e.started_at < (date_trunc('day',now() AT TIME ZONE u.timezone)+interval '1 day') AT TIME ZONE u.timezone AND COALESCE(e.ended_at,now()) > date_trunc('day',now() AT TIME ZONE u.timezone) AT TIME ZONE u.timezone) s ON true
-        LEFT JOIN LATERAL (SELECT SUM(EXTRACT(EPOCH FROM (COALESCE(e.ended_at,now())-e.started_at)))::int seconds FROM time_tracker.time_entries e WHERE e.task_id=t.id AND e.user_id=$1) a ON true
-        WHERE p.owner_id=$1 GROUP BY p.id ORDER BY p.status,p.created_at`,
+        `WITH bounds AS (
+           SELECT date_trunc('day', now() AT TIME ZONE timezone) AT TIME ZONE timezone AS day_start,
+                  (date_trunc('day', now() AT TIME ZONE timezone) + interval '1 day') AT TIME ZONE timezone AS day_end
+             FROM time_tracker.users WHERE id = $1
+         ), task_stats AS (
+           SELECT t.id,
+                  COALESCE(SUM(EXTRACT(EPOCH FROM (
+                    LEAST(COALESCE(e.ended_at, now()), b.day_end) - GREATEST(e.started_at, b.day_start)
+                  ))) FILTER (WHERE e.started_at < b.day_end AND COALESCE(e.ended_at, now()) > b.day_start), 0)::int AS today_seconds,
+                  COALESCE(SUM(EXTRACT(EPOCH FROM (COALESCE(e.ended_at, now()) - e.started_at))), 0)::int AS total_seconds
+             FROM time_tracker.tasks t CROSS JOIN bounds b
+             LEFT JOIN time_tracker.time_entries e ON e.task_id = t.id AND e.user_id = $1
+            WHERE t.owner_id = $1 GROUP BY t.id
+         )
+         SELECT p.id,p.name,p.description,p.color,p.status,
+                COALESCE(json_agg(json_build_object(
+                  'id',t.id,'name',t.name,'description',t.description,'status',t.status,
+                  'todaySeconds',COALESCE(s.today_seconds,0),'totalSeconds',COALESCE(s.total_seconds,0)
+                ) ORDER BY t.created_at) FILTER (WHERE t.id IS NOT NULL),'[]') tasks
+           FROM time_tracker.projects p
+           LEFT JOIN time_tracker.tasks t ON t.project_id=p.id AND t.owner_id=p.owner_id
+           LEFT JOIN task_stats s ON s.id=t.id
+          WHERE p.owner_id=$1 GROUP BY p.id ORDER BY p.status,p.created_at`,
         [uid],
       ),
       getRunning(pool, uid),
       pool.query(
-        `SELECT COALESCE(SUM(EXTRACT(EPOCH FROM (LEAST(COALESCE(e.ended_at,now()),(date_trunc('day',now() AT TIME ZONE u.timezone)+interval '1 day') AT TIME ZONE u.timezone)-GREATEST(e.started_at,date_trunc('day',now() AT TIME ZONE u.timezone) AT TIME ZONE u.timezone))),0)::int seconds FROM time_tracker.time_entries e JOIN time_tracker.users u ON u.id=e.user_id WHERE e.user_id=$1 AND e.started_at < (date_trunc('day',now() AT TIME ZONE u.timezone)+interval '1 day') AT TIME ZONE u.timezone AND COALESCE(e.ended_at,now()) > date_trunc('day',now() AT TIME ZONE u.timezone) AT TIME ZONE u.timezone`,
+        `WITH bounds AS (
+           SELECT date_trunc('day', now() AT TIME ZONE timezone) AT TIME ZONE timezone AS day_start,
+                  (date_trunc('day', now() AT TIME ZONE timezone) + interval '1 day') AT TIME ZONE timezone AS day_end
+             FROM time_tracker.users WHERE id = $1
+         )
+         SELECT COALESCE(SUM(EXTRACT(EPOCH FROM (
+                  LEAST(COALESCE(e.ended_at, now()), b.day_end) - GREATEST(e.started_at, b.day_start)
+                ))), 0)::int AS seconds
+           FROM time_tracker.time_entries e CROSS JOIN bounds b
+          WHERE e.user_id=$1 AND e.started_at < b.day_end AND COALESCE(e.ended_at,now()) > b.day_start`,
         [uid],
       ),
     ]);
@@ -134,12 +159,26 @@ async function route(req: IncomingMessage, res: ServerResponse) {
 }
 
 const server = createServer((req, res) =>
-  route(req, res).catch((error) => {
+  {
+    const origin = req.headers.origin;
+    if (
+      origin &&
+      new Set([
+        "http://127.0.0.1:1420",
+        "tauri://localhost",
+        "http://tauri.localhost",
+      ]).has(origin)
+    ) {
+      res.setHeader("access-control-allow-origin", origin);
+      res.setHeader("vary", "Origin");
+    }
+    return route(req, res).catch((error) => {
     console.error(error instanceof Error ? error.message : "Request failed");
     send(res, Number(error?.status) || 400, {
       error: error instanceof Error ? error.message : "Request failed",
     });
-  }),
+    });
+  },
 );
 server.listen(port, "127.0.0.1", () =>
   console.log(`Time Tracker API listening on http://127.0.0.1:${port}`),

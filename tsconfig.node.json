@@ -1,4 +1,4 @@
 {
   "compilerOptions": {"composite": true, "target": "ES2022", "skipLibCheck": true, "module": "ESNext", "moduleResolution": "Bundler", "allowImportingTsExtensions": true, "strict": true, "noEmit": true, "types": ["node"]},
-  "include": ["vite.config.ts", "server", "tests"]
+  "include": ["vite.config.ts", "server", "tests", "src/lib/time.ts", "src/types.ts"]
 }

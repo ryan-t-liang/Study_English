@@ -22,7 +22,7 @@ import {
   X,
 } from "lucide-react";
 import { api } from "./lib/api";
-import { dayKey, duration, formatDuration } from "./lib/time";
+import { duration, entryOverlapSeconds, formatDuration } from "./lib/time";
 import type { Dashboard, Entry, Project } from "./types";
 type Page = "today" | "projects" | "entries" | "reports" | "settings";
 const labels: { id: Page; label: string; icon: typeof Clock3 }[] = [
@@ -542,28 +542,51 @@ function Entries({ entries, tick }: { entries: Entry[]; tick: number }) {
 }
 
 function Reports({ entries, data }: { entries: Entry[]; data: Dashboard }) {
-  const now = Date.now(),
-    week = entries.filter(
-      (e) => new Date(e.startedAt).getTime() > now - 7 * 864e5,
-    ),
-    total = week.reduce((s, e) => s + duration(e), 0),
-    byProject = Object.values(
-      week.reduce<
-        Record<string, { name: string; color: string; seconds: number }>
-      >((a, e) => {
-        a[e.projectId] ??= { name: e.projectName, color: e.color, seconds: 0 };
-        a[e.projectId].seconds += duration(e);
-        return a;
-      }, {}),
-    ).sort((a, b) => b.seconds - a.seconds);
-  const days = Array.from({ length: 7 }, (_, i) => {
-      const d = new Date(now - (6 - i) * 864e5),
-        key = dayKey(d);
+  const now = Date.now();
+  const today = new Date(now);
+  today.setHours(0, 0, 0, 0);
+  const rangeStart = today.getTime() - 6 * 864e5;
+  const rangeEnd = today.getTime() + 864e5;
+  const week = entries.filter(
+    (entry) =>
+      new Date(entry.startedAt).getTime() < rangeEnd &&
+      (entry.endedAt ? new Date(entry.endedAt).getTime() : now) > rangeStart,
+  );
+  const total = week.reduce(
+    (sum, entry) =>
+      sum + entryOverlapSeconds(entry, rangeStart, rangeEnd, now),
+    0,
+  );
+  const byProject = Object.values(
+    week.reduce<
+      Record<string, { name: string; color: string; seconds: number }>
+    >((accumulator, entry) => {
+      accumulator[entry.projectId] ??= {
+        name: entry.projectName,
+        color: entry.color,
+        seconds: 0,
+      };
+      accumulator[entry.projectId].seconds += entryOverlapSeconds(
+        entry,
+        rangeStart,
+        rangeEnd,
+        now,
+      );
+      return accumulator;
+    }, {}),
+  ).sort((a, b) => b.seconds - a.seconds);
+  const days = Array.from({ length: 7 }, (_, index) => {
+      const dayStart = rangeStart + index * 864e5;
+      const dayEnd = dayStart + 864e5;
       return {
-        label: new Intl.DateTimeFormat("zh-CN", { weekday: "short" }).format(d),
-        value: week
-          .filter((e) => dayKey(new Date(e.startedAt)) === key)
-          .reduce((s, e) => s + duration(e), 0),
+        label: new Intl.DateTimeFormat("zh-CN", { weekday: "short" }).format(
+          new Date(dayStart),
+        ),
+        value: week.reduce(
+          (sum, entry) =>
+            sum + entryOverlapSeconds(entry, dayStart, dayEnd, now),
+          0,
+        ),
       };
     }),
     max = Math.max(...days.map((d) => d.value), 1);

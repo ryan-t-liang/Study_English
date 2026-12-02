@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { overlapSeconds } from "../server/timer-service.ts";
+import { entryOverlapSeconds } from "../src/lib/time.ts";
 test("splits an entry at local-day boundaries through range intersection", () => {
   const start = new Date("2026-12-02T15:30:00Z"),
     end = new Date("2026-12-02T17:00:00Z");
@@ -44,3 +45,25 @@ test("uses now for a running entry", () =>
     ),
     3600,
   ));
+
+test("reporting splits a cross-midnight entry across local day ranges", () => {
+  const entry = {
+    id: "entry",
+    startedAt: "2026-12-01T15:30:00.000Z",
+    endedAt: "2026-12-01T17:00:00.000Z",
+    stopReason: "manual",
+    taskId: "task",
+    taskName: "Cross midnight",
+    projectId: "project",
+    projectName: "QA",
+    color: "#0984e3",
+  };
+  assert.equal(
+    entryOverlapSeconds(
+      entry,
+      new Date("2026-12-01T16:00:00.000Z").getTime(),
+      new Date("2026-12-02T16:00:00.000Z").getTime(),
+    ),
+    3600,
+  );
+});
