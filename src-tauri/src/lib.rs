@@ -3,7 +3,7 @@ use keyring::Entry;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{sync::{atomic::{AtomicBool, Ordering}, Mutex, OnceLock}, time::{Duration, Instant}};
-use tauri::{menu::{Menu, MenuItem, PredefinedMenuItem}, tray::TrayIconBuilder, Manager};
+use tauri::{menu::{Menu, MenuItem, PredefinedMenuItem}, tray::TrayIconBuilder, AppHandle, Emitter, Manager};
 
 const KEYCHAIN_SERVICE: &str = "com.ryantliang.time-entry";
 const KEYCHAIN_ACCOUNT: &str = "device-connection";
@@ -143,11 +143,12 @@ fn reset_device_auth_result(local_cleared: bool, server_revoked: bool) -> ResetD
 #[tauri::command]
 fn request_menu_sync() { SYNC_REQUESTED.store(true, Ordering::Release); }
 
-fn post(path: String) {
+fn post(app: AppHandle, path: String) {
   tauri::async_runtime::spawn(async move {
     if let Ok(Some(connection)) = load_connection() {
       if send(&connection, "POST", &path, None).await.is_ok() {
         SYNC_REQUESTED.store(true, Ordering::Release);
+        let _ = app.emit("timer-state-changed", ());
       }
     }
   });
@@ -235,16 +236,17 @@ pub fn run() {
       let initial = Menu::new(app)?;
       initial.append(&MenuItem::with_id(app, "open", "打开时光", true, None::<&str>)?)?;
       initial.append(&MenuItem::with_id(app, "quit", "退出", true, None::<&str>)?)?;
+      let tray_icon = tauri::image::Image::from_bytes(include_bytes!("../icons/menu-bar-template.png"))?;
       let tray = TrayIconBuilder::new()
-        .icon(app.default_window_icon().cloned().expect("application icon"))
+        .icon_templated(tray_icon)
         .tooltip("时光 · 正在连接").menu(&initial)
         .on_menu_event(|app, event| {
           let value = event.id.as_ref();
           match value {
             "open" => if let Some(window) = app.get_webview_window("main") { let _ = window.show(); let _ = window.set_focus(); },
-            "stop" => post("/api/timer/stop".into()),
+            "stop" => post(app.clone(), "/api/timer/stop".into()),
             "quit" => app.exit(0),
-            task if task.starts_with("task:") => post(format!("/api/tasks/{}/start", &task[5..])),
+            task if task.starts_with("task:") => post(app.clone(), format!("/api/tasks/{}/start", &task[5..])),
             _ => {}
           }
         }).build(app)?;

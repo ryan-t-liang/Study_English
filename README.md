@@ -43,3 +43,5 @@ npm run desktop:build
 DMG 位于 `src-tauri/target/release/bundle/dmg/`。当前使用 ad-hoc 签名，可做受控安装；公开分发仍需 Apple Developer ID 与 notarization。
 
 V3.1.1 Final 的冻结结论、完整回归结果和已知问题记录见 [docs/V3.1.1-FINAL-TEST-REPORT-2026-12-02.md](docs/V3.1.1-FINAL-TEST-REPORT-2026-12-02.md) 与 [docs/V3.1.1-FINAL-ISSUES-2026-12-02.md](docs/V3.1.1-FINAL-ISSUES-2026-12-02.md)。V3.1 基线记录保留在 [docs/V3.1-RELEASE-2026-12-02.md](docs/V3.1-RELEASE-2026-12-02.md)。
+
+V3.1.1 的桌面交互与图标热修验证见 [docs/V3.1.1-UI-HOTFIX-2026-12-02.md](docs/V3.1.1-UI-HOTFIX-2026-12-02.md)。

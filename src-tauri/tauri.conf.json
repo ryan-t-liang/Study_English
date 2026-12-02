@@ -30,6 +30,7 @@
   "bundle": {
     "active": true,
     "targets": "all",
+    "icon": ["icons/icon.icns", "icons/icon.png"],
     "category": "Productivity",
     "shortDescription": "自动记录项目与任务工时",
     "macOS": { "minimumSystemVersion": "11.0", "signingIdentity": "-" }

@@ -24,6 +24,7 @@ import {
   X,
 } from "lucide-react";
 import { api } from "./lib/api";
+import { listen } from "@tauri-apps/api/event";
 import { t } from "./lib/i18n";
 import { createCsv } from "./lib/csv";
 import { beijingDate, beijingDateTimeInput, beijingDayStart, beijingMonthEnd, beijingMonthStart, beijingWeekEnd, beijingWeekStart, formatBeijing, formatBeijingCsv, nextBeijingDayStart, parseBeijingDateTime, shiftBeijingDate } from "./lib/beijing-time";
@@ -72,6 +73,14 @@ export default function App() {
     return () => clearInterval(refresh);
   }, [load]);
   useEffect(() => {
+    if (!("__TAURI_INTERNALS__" in window)) return;
+    let unlisten: (() => void) | undefined;
+    void listen("timer-state-changed", () => void load()).then((dispose) => {
+      unlisten = dispose;
+    });
+    return () => unlisten?.();
+  }, [load]);
+  useEffect(() => {
     document.documentElement.dataset.theme = theme;
     localStorage.setItem("tt-theme", theme);
   }, [theme]);
@@ -106,11 +115,11 @@ export default function App() {
   const title = settings ? t("common.settings") : t(`nav.${page}` as "nav.today");
   return (
     <div className="desktop-app">
-      <header className="titlebar">
-        <div>
-          <h1>{title}</h1>
+      <header className="titlebar" data-tauri-drag-region>
+        <div data-tauri-drag-region>
+          <h1 data-tauri-drag-region>{title}</h1>
           {page === "today" && !settings && (
-            <span>{dateLabel(new Date())}</span>
+            <span data-tauri-drag-region>{dateLabel(new Date())}</span>
           )}
         </div>
         <div className="header-tools">

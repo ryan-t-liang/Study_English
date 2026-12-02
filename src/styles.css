@@ -856,18 +856,19 @@ button:disabled {
   z-index: 50;
   background: rgba(0, 0, 0, 0.28);
   display: flex;
-  align-items: flex-end;
+  align-items: center;
   justify-content: center;
+  padding: 16px;
 }
 .sheet {
-  width: min(100%, 540px);
+  width: min(100%, 500px);
   max-height: 88vh;
   overflow: auto;
   background: var(--surface);
   border: 1px solid var(--line);
-  border-radius: 14px 14px 0 0;
+  border-radius: 14px;
   padding: 14px 16px 18px;
-  box-shadow: 0 -8px 30px rgba(0, 0, 0, 0.12);
+  box-shadow: 0 14px 42px rgba(0, 0, 0, 0.18);
 }
 .sheet-title {
   display: flex;
@@ -908,6 +909,12 @@ button:disabled {
   padding: 8px 9px;
   outline: 0;
   font-size: 11px;
+}
+.form-field select {
+  min-height: 42px;
+  padding: 0 12px;
+  font-size: 13px;
+  background-color: var(--surface);
 }
 .form-field textarea {
   min-height: 52px;
@@ -953,10 +960,6 @@ button:disabled {
   }
   .sheet {
     border-radius: 14px;
-    margin-bottom: 24px;
-  }
-  .modal-backdrop {
-    align-items: flex-end;
   }
   .manage-task {
     font-size: 11px;
