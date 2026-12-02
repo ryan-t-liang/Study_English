@@ -42,6 +42,20 @@ export type Entry = {
   color: string;
   revision?: number;
 };
+export type EntryPage = {
+  entries: Entry[];
+  pageSize: 50 | 100 | 200;
+  totalCount: number;
+  totalSeconds: number;
+  snapshotAt: string;
+  nextCursor: string | null;
+};
+export type DeviceInfo = {
+  id: string;
+  label: string;
+  createdAt: string;
+  lastUsedAt: string | null;
+};
 export type ReportData = {
   rangeStart: string;
   rangeEnd: string;

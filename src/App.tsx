@@ -24,8 +24,10 @@ import {
   X,
 } from "lucide-react";
 import { api } from "./lib/api";
-import { getActiveLocale, setActiveLocale, t } from "./lib/i18n";
-import { duration, entryOverlapSeconds, formatDuration } from "./lib/time";
+import { t } from "./lib/i18n";
+import { createCsv } from "./lib/csv";
+import { beijingDate, beijingDateTimeInput, beijingDayStart, beijingMonthStart, beijingWeekStart, formatBeijing, formatBeijingCsv, nextBeijingDayStart, parseBeijingDateTime, shiftBeijingDate } from "./lib/beijing-time";
+import { duration, formatDuration } from "./lib/time";
 import type { Dashboard, Entry, Project, ReportData, Running, Task } from "./types";
 
 type Page = "today" | "projects" | "entries" | "reports";
@@ -45,8 +47,7 @@ export default function App() {
   const [page, setPage] = useState<Page>("today");
   const [settings, setSettings] = useState(false);
   const [data, setData] = useState<Dashboard | null>(null);
-  const [entries, setEntries] = useState<Entry[]>([]);
-  const [profile, setProfile] = useState<{ id: string; displayName: string; timezone: string; locale: "zh-CN" | "en-US" } | null>(null);
+  const [recordsRefresh, setRecordsRefresh] = useState(0);
   const [error, setError] = useState("");
   const [loading, setLoading] = useState(true);
   const [modal, setModal] = useState<Modal>(null);
@@ -57,15 +58,8 @@ export default function App() {
   const load = useCallback(async () => {
     try {
       setError("");
-      const [dashboard, history, currentProfile] = await Promise.all([
-        api.dashboard(),
-        api.entries(),
-        api.profile(),
-      ]);
+      const dashboard = await api.dashboard();
       setData(dashboard);
-      setEntries(history.entries);
-      setProfile(currentProfile);
-      setActiveLocale(currentProfile.locale);
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : t("state.offline"));
     } finally {
@@ -103,6 +97,7 @@ export default function App() {
       setError("");
       await work();
       await load();
+      setRecordsRefresh((value) => value + 1);
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : t("state.failed"));
     }
@@ -154,7 +149,7 @@ export default function App() {
           <div className="loading-state">{t("state.syncing")}</div>
         ) : (
           (settings ? (
-            <SettingsView theme={theme} setTheme={setTheme} profile={profile} onSaved={load} />
+            <SettingsView theme={theme} setTheme={setTheme} onSaved={load} />
           ) : (
             data &&
             <>
@@ -193,8 +188,8 @@ export default function App() {
               )}
               {page === "entries" && (
                 <EntriesView
-                  entries={entries}
                   projects={data.projects}
+                  refreshKey={recordsRefresh}
                   onNew={() => setModal({ type: "entry" })}
                   onEdit={(entry) => setModal({ type: "entry", entry })}
                   onDelete={(entry) =>
@@ -204,7 +199,7 @@ export default function App() {
                 />
               )}
               {page === "reports" && (
-                <Reports timezone={profile?.timezone ?? Intl.DateTimeFormat().resolvedOptions().timeZone} />
+                <Reports />
               )}
             </>
           ))
@@ -491,7 +486,7 @@ function TimerCard({
       <div className="timer-meta">
         <span>
           开始于{" "}
-          {new Date(running.startedAt).toLocaleTimeString(getActiveLocale(), {
+          {formatBeijing(running.startedAt, {
             hour: "2-digit",
             minute: "2-digit",
           })}
@@ -673,119 +668,101 @@ function Projects({
   );
 }
 
-function EntriesView({
-  entries,
-  projects,
-  onNew,
-  onEdit,
-  onDelete,
-}: {
-  entries: Entry[];
+function EntriesView({ projects, refreshKey, onNew, onEdit, onDelete }: {
   projects: Project[];
+  refreshKey: number;
   onNew: () => void;
   onEdit: (entry: Entry) => void;
   onDelete: (entry: Entry) => void;
 }) {
-  const [filtered, setFiltered] = useState(entries);
   const [from, setFrom] = useState("");
   const [to, setTo] = useState("");
   const [projectId, setProjectId] = useState("");
   const [taskId, setTaskId] = useState("");
-  const [state, setState] = useState("");
   const [reason, setReason] = useState("");
   const [group, setGroup] = useState<"none" | "date" | "project" | "task">("date");
-  const [ascending, setAscending] = useState(false);
+  const [pageSize, setPageSize] = useState<50 | 100 | 200>(50);
+  const [page, setPage] = useState<import("./types").EntryPage | null>(null);
+  const [cursors, setCursors] = useState<(string | null)[]>([null]);
   const [detail, setDetail] = useState<string | null>(null);
-  useEffect(() => {
-    const params = new URLSearchParams();
-    if (from) params.set("from", new Date(`${from}T00:00:00`).toISOString());
-    if (to) { const end = new Date(`${to}T00:00:00`); end.setDate(end.getDate() + 1); params.set("to", end.toISOString()); }
+  const [busy, setBusy] = useState(false);
+  const filters = useMemo(() => {
+    const params = new URLSearchParams({ pageSize: String(pageSize) });
+    if (from) params.set("from", beijingDayStart(from));
+    if (to) params.set("to", nextBeijingDayStart(to));
     if (projectId) params.set("projectId", projectId);
     if (taskId) params.set("taskId", taskId);
-    if (state) params.set("state", state);
     if (reason) params.set("reason", reason);
-    api.entries(`?${params}`).then((value) => setFiltered(value.entries)).catch(() => undefined);
-  }, [entries, from, to, projectId, taskId, state, reason]);
+    return params;
+  }, [from, to, projectId, taskId, reason, pageSize]);
+  const loadPage = useCallback(async (cursor: string | null, snapshot?: string) => {
+    const params = new URLSearchParams(filters);
+    if (cursor) params.set("cursor", cursor);
+    if (snapshot) params.set("snapshot", snapshot);
+    setBusy(true);
+    try { setPage(await api.entries(`?${params}`)); } finally { setBusy(false); }
+  }, [filters]);
+  useEffect(() => { setCursors([null]); void loadPage(null); }, [loadPage, refreshKey]);
   const availableTasks = projects.find((project) => project.id === projectId)?.tasks ?? projects.flatMap((project) => project.tasks);
-  const sorted = [...filtered].sort((a, b) => (ascending ? 1 : -1) * (new Date(a.startedAt).getTime() - new Date(b.startedAt).getTime()));
-  const grouped = sorted.reduce<Record<string, Entry[]>>((result, entry) => {
-    const key = group === "date" ? new Date(entry.startedAt).toLocaleDateString() : group === "project" ? entry.projectName : group === "task" ? entry.taskName : t("entries.all");
+  const grouped = (page?.entries ?? []).reduce<Record<string, Entry[]>>((result, entry) => {
+    const key = group === "date" ? formatBeijing(entry.startedAt, { year: "numeric", month: "2-digit", day: "2-digit" }) : group === "project" ? entry.projectName : group === "task" ? entry.taskName : t("entries.all");
     (result[key] ??= []).push(entry); return result;
   }, {});
-  const total = filtered.reduce((sum, entry) => sum + duration(entry), 0);
-  const exportCsv = () => downloadCsv(
-    [t("entries.date"),t("entries.projectName"),t("entries.taskName"),t("entries.startTime"),t("entries.endTime"),t("entries.seconds"),t("entries.formatted"),t("entries.reason"),t("common.note")],
-    filtered.map((entry) => [new Date(entry.startedAt).toLocaleDateString(),entry.projectName,entry.taskName,entry.startedAt,entry.endedAt ?? "",String(duration(entry)),formatDuration(duration(entry)),entry.stopReason ?? "",entry.note ?? ""]),
-    `time-entry-filtered-${toDateInput(new Date())}.csv`,
-  );
-  return (
-    <div className="list-page">
-      <div className="page-actions">
-        <span>{filtered.length} 条 · {formatDuration(total)}</span>
-        <button onClick={exportCsv}><Download size={14} />CSV</button>
-        <button onClick={onNew}>
-          <Plus size={14} />
-          {t("entries.add")}
-        </button>
-      </div>
-      <div className="entry-filters">
-        <input type="date" aria-label={t("entries.startDate")} value={from} onChange={(e) => setFrom(e.target.value)} />
-        <input type="date" aria-label={t("entries.endDate")} value={to} onChange={(e) => setTo(e.target.value)} />
-        <select aria-label={t("common.project")} value={projectId} onChange={(e) => { setProjectId(e.target.value); setTaskId(""); }}><option value="">{t("entries.allProjects")}</option>{projects.map((project) => <option key={project.id} value={project.id}>{project.name}</option>)}</select>
-        <select aria-label={t("common.task")} value={taskId} onChange={(e) => setTaskId(e.target.value)}><option value="">{t("entries.allTasks")}</option>{availableTasks.map((task) => <option key={task.id} value={task.id}>{task.name}</option>)}</select>
-        <select value={state} onChange={(e) => setState(e.target.value)}><option value="">{t("entries.allStates")}</option><option value="running">{t("entries.running")}</option><option value="ended">{t("entries.ended")}</option></select>
-        <select value={reason} onChange={(e) => setReason(e.target.value)}><option value="">{t("entries.allReasons")}</option><option value="manual">{t("entries.manual")}</option><option value="switch">{t("entries.switch")}</option><option value="complete">{t("entries.complete")}</option><option value="adjustment">{t("entries.adjustment")}</option></select>
-        <select value={group} onChange={(e) => setGroup(e.target.value as typeof group)}><option value="date">{t("entries.byDate")}</option><option value="project">{t("entries.byProject")}</option><option value="task">{t("entries.byTask")}</option><option value="none">{t("entries.noGroup")}</option></select>
-        <button onClick={() => setAscending((value) => !value)}>{ascending ? t("entries.asc") : t("entries.desc")}</button>
-      </div>
-      <div className="entry-list">
-        {Object.entries(grouped).map(([label, items]) => <section className="entry-group" key={label}>
-          <h3>{label}<span>{formatDuration(items.reduce((sum, item) => sum + duration(item), 0))}</span></h3>
-          {items.map((entry) => (<article className="entry-row" key={entry.id} onClick={() => setDetail(detail === entry.id ? null : entry.id)}>
-            <span className="entry-color" style={{ background: entry.color }} />
-            <div className="entry-main">
-              <strong>{entry.taskName}</strong>
-              <span>
-                {entry.projectName} ·{" "}
-                {new Date(entry.startedAt).toLocaleDateString(getActiveLocale(), {
-                  month: "short",
-                  day: "numeric",
-                })}
-              </span>
-            </div>
-            <div className="entry-time">
-              <strong>{formatDuration(duration(entry))}</strong>
-              <span>{timeRange(entry)}</span>
-            </div>
-            {entry.endedAt && (
-              <div className="entry-actions">
-                <button aria-label={t("editor.editEntry")} onClick={(event) => { event.stopPropagation(); onEdit(entry); }}>
-                  <Pencil size={13} />
-                </button>
-                <button aria-label={t("common.delete")} onClick={(event) => { event.stopPropagation(); onDelete(entry); }}>
-                  <Trash2 size={13} />
-                </button>
-              </div>
-            )}
-            {detail === entry.id && <div className="entry-detail"><span>{t("common.start")}：{new Date(entry.startedAt).toLocaleString()}</span><span>{t("common.end")}：{entry.endedAt ? new Date(entry.endedAt).toLocaleString() : t("entries.running")}</span><span>{t("entries.reasonLabel")}：{entry.stopReason ?? "—"}</span><span>{t("common.note")}：{entry.note || "—"}</span></div>}
-          </article>))}
-        </section>)}
-      </div>
+  const exportCsv = async () => {
+    setBusy(true);
+    try {
+      const params = new URLSearchParams(filters); params.delete("pageSize");
+      const all = await api.allEntries(`?${params}`);
+      downloadCsv(
+        [t("entries.date"),t("entries.projectName"),t("entries.taskName"),t("entries.startTime"),t("entries.endTime"),t("entries.seconds"),t("entries.formatted"),t("entries.reason"),t("common.note")],
+        all.map((entry) => [beijingDate(entry.startedAt),entry.projectName,entry.taskName,formatBeijingCsv(entry.startedAt),entry.endedAt ? formatBeijingCsv(entry.endedAt) : "",String(duration(entry)),formatDuration(duration(entry)),entry.stopReason ?? "",entry.note ?? ""]),
+        `time-entry-${beijingDate()}.csv`,
+      );
+    } finally { setBusy(false); }
+  };
+  const currentPage = cursors.length;
+  return <div className="list-page">
+    <div className="page-actions">
+      <span>{page?.totalCount ?? 0} 条 · {formatDuration(page?.totalSeconds ?? 0)}</span>
+      <button disabled={busy} onClick={exportCsv}><Download size={14} />导出全部</button>
+      <button onClick={onNew}><Plus size={14} />{t("entries.add")}</button>
     </div>
-  );
+    <div className="entry-filters">
+      <input type="date" aria-label={t("entries.startDate")} value={from} onChange={(event) => setFrom(event.target.value)} />
+      <input type="date" aria-label={t("entries.endDate")} value={to} onChange={(event) => setTo(event.target.value)} />
+      <select value={projectId} onChange={(event) => { setProjectId(event.target.value); setTaskId(""); }}><option value="">{t("entries.allProjects")}</option>{projects.map((project) => <option key={project.id} value={project.id}>{project.name}</option>)}</select>
+      <select value={taskId} onChange={(event) => setTaskId(event.target.value)}><option value="">{t("entries.allTasks")}</option>{availableTasks.map((task) => <option key={task.id} value={task.id}>{task.name}</option>)}</select>
+      <select value={reason} onChange={(event) => setReason(event.target.value)}><option value="">{t("entries.allReasons")}</option><option value="manual">{t("entries.manual")}</option><option value="switch">{t("entries.switch")}</option><option value="complete">{t("entries.complete")}</option><option value="adjustment">{t("entries.adjustment")}</option></select>
+      <select value={group} onChange={(event) => setGroup(event.target.value as typeof group)}><option value="date">{t("entries.byDate")}</option><option value="project">{t("entries.byProject")}</option><option value="task">{t("entries.byTask")}</option><option value="none">{t("entries.noGroup")}</option></select>
+      <select value={pageSize} onChange={(event) => setPageSize(Number(event.target.value) as 50 | 100 | 200)}><option value="50">每页 50 条</option><option value="100">每页 100 条</option><option value="200">每页 200 条</option></select>
+    </div>
+    <div className="entry-list">
+      {busy && !page ? <div className="loading-state">正在加载…</div> : Object.entries(grouped).map(([label, items]) => <section className="entry-group" key={label}>
+        <h3>{label}<span>{formatDuration(items.reduce((sum, item) => sum + duration(item), 0))}</span></h3>
+        {items.map((entry) => <article className="entry-row" key={entry.id} onClick={() => setDetail(detail === entry.id ? null : entry.id)}>
+          <span className="entry-color" style={{ background: entry.color }} />
+          <div className="entry-main"><strong>{entry.taskName}</strong><span>{entry.projectName} · {formatBeijing(entry.startedAt, { month: "short", day: "numeric" })}</span></div>
+          <div className="entry-time"><strong>{formatDuration(duration(entry))}</strong><span>{timeRange(entry)}</span></div>
+          {entry.endedAt && <div className="entry-actions"><button aria-label="编辑工时" onClick={(event) => { event.stopPropagation(); onEdit(entry); }}><Pencil size={13} /></button><button aria-label="删除工时" onClick={(event) => { event.stopPropagation(); onDelete(entry); }}><Trash2 size={13} /></button></div>}
+          {detail === entry.id && <div className="entry-detail"><span>开始：{formatBeijingCsv(entry.startedAt)}</span><span>结束：{entry.endedAt ? formatBeijingCsv(entry.endedAt) : "进行中"}</span><span>原因：{entry.stopReason ?? "—"}</span><span>备注：{entry.note || "—"}</span></div>}
+        </article>)}
+      </section>)}
+    </div>
+    <div className="pagination"><button disabled={currentPage === 1 || busy} onClick={() => { const next = cursors.slice(0, -1); setCursors(next); void loadPage(next[next.length - 1] ?? null, page?.snapshotAt); }}>上一页</button><span>第 {currentPage} 页</span><button disabled={!page?.nextCursor || busy} onClick={() => { const next = [...cursors, page!.nextCursor]; setCursors(next); void loadPage(page!.nextCursor, page!.snapshotAt); }}>下一页</button></div>
+  </div>;
 }
 
-function Reports({ timezone }: { timezone: string }) {
+function Reports() {
   const [range, setRange] = useState<"day" | "week" | "month" | "custom">(
     "week",
   );
   const [customFrom, setCustomFrom] = useState(
-    toDateInput(new Date(Date.now() - 6 * 864e5)),
+    shiftBeijingDate(beijingDate(), -6),
   );
-  const [customTo, setCustomTo] = useState(toDateInput(new Date()));
+  const [customTo, setCustomTo] = useState(beijingDate());
   const [report, setReport] = useState<ReportData | null>(null);
   const [selectedProject, setSelectedProject] = useState("");
-  const dates = reportDateBounds(range, customFrom, customTo, timezone);
+  const dates = reportDateBounds(range, customFrom, customTo);
   useEffect(() => {
     const params = new URLSearchParams({ fromDate: dates.from, toDate: dates.to });
     if (selectedProject) params.set("projectId", selectedProject);
@@ -856,23 +833,20 @@ function Reports({ timezone }: { timezone: string }) {
 function SettingsView({
   theme,
   setTheme,
-  profile,
   onSaved,
 }: {
   theme: string;
   setTheme: (theme: "light" | "dark") => void;
-  profile: { timezone: string; locale: "zh-CN" | "en-US" } | null;
   onSaved: () => Promise<void>;
 }) {
-  const systemTimezone = Intl.DateTimeFormat().resolvedOptions().timeZone;
-  const [timezone, setTimezone] = useState(profile?.timezone ?? systemTimezone);
-  const [locale, setLocale] = useState<"zh-CN" | "en-US">(profile?.locale ?? "zh-CN");
   const [autostart, setAutostart] = useState(false);
   const [connection, setConnection] = useState<{ configured: boolean; apiBase?: string } | null>(null);
+  const [device, setDevice] = useState<import("./types").DeviceInfo | null>(null);
+  const [apiOnline, setApiOnline] = useState<boolean | null>(null);
   const [apiBase, setApiBase] = useState("https://gridworks.cn/time-entry-api");
   const [token, setToken] = useState("");
-  useEffect(() => { if (profile) { setTimezone(profile.timezone); setLocale(profile.locale); } }, [profile]);
-  useEffect(() => { if (!("__TAURI_INTERNALS__" in window)) return; Promise.all([import("@tauri-apps/plugin-autostart").then((item) => item.isEnabled()), api.connectionInfo()]).then(([enabled, info]) => { setAutostart(enabled); setConnection(info); if (info.apiBase) setApiBase(info.apiBase); }).catch(() => undefined); }, []);
+  const reconnect = async () => { try { setDevice(await api.device()); setApiOnline(true); } catch { setApiOnline(false); } };
+  useEffect(() => { if (!("__TAURI_INTERNALS__" in window)) return; Promise.all([import("@tauri-apps/plugin-autostart").then((item) => item.isEnabled()), api.connectionInfo()]).then(async ([enabled, info]) => { setAutostart(enabled); setConnection(info); if (info.apiBase) setApiBase(info.apiBase); if (info.configured) await reconnect(); }).catch(() => setApiOnline(false)); }, []);
   const toggleAutostart = async () => { const plugin = await import("@tauri-apps/plugin-autostart"); if (autostart) await plugin.disable(); else await plugin.enable(); setAutostart(!autostart); };
   return (
     <div className="settings-view">
@@ -893,14 +867,9 @@ function SettingsView({
           </button>
         </div>
       </section>
-      <section>
-        <label>{t("settings.timezone")}</label>
-        <select value={timezone} onChange={(event) => setTimezone(event.target.value)}>{Array.from(new Set([systemTimezone,"Asia/Shanghai","Asia/Tokyo","Europe/London","America/New_York","America/Los_Angeles"])).map((item) => <option key={item}>{item}</option>)}</select>
-      </section>
-      <section><label>{t("settings.language")}</label><select value={locale} onChange={(event) => setLocale(event.target.value as typeof locale)}><option value="zh-CN">简体中文</option><option value="en-US">English</option></select></section>
+      <section><label>业务时区</label><span>{t("settings.timezoneFixed")}</span></section>
       <section><label>{t("settings.autostart")}</label><button className="plain-button" onClick={toggleAutostart}>{autostart ? t("settings.enabled") : t("settings.disabled")}</button></section>
-      <section><label>{t("settings.data")}</label><button className="plain-button" disabled={!profile} onClick={async () => { await api.updateProfile({ timezone, locale }); await onSaved(); }}>{t("settings.save")}</button></section>
-      {"__TAURI_INTERNALS__" in window && <section className="connection-settings"><label>{t("settings.connection")}</label><span>{connection?.configured ? `${t("settings.connected")} · ${connection.apiBase}` : t("settings.notConnected")}</span>{!connection?.configured && <><input value={apiBase} onChange={(event) => setApiBase(event.target.value)} placeholder={t("settings.api")} /><input type="password" value={token} onChange={(event) => setToken(event.target.value)} placeholder={t("settings.token")} /><button className="plain-button" onClick={async () => { const info = await api.configureConnection(apiBase, token); setConnection(info); setToken(""); await onSaved(); }}>{t("settings.connect")}</button></>}</section>}
+      {"__TAURI_INTERNALS__" in window && <section className="connection-settings"><label>{t("settings.connection")}</label><span>{connection?.configured ? `${t("settings.connected")} · ${device?.label ?? "当前 Mac"}` : t("settings.notConnected")}</span><span>{apiOnline === true ? t("settings.apiOnline") : apiOnline === false ? t("settings.apiOffline") : "正在检查 API…"}</span>{connection?.configured ? <div className="connection-actions"><button className="plain-button" onClick={reconnect}>{t("settings.reconnect")}</button><button className="danger-button" onClick={async () => { if (!confirm("重置后当前令牌将立即失效，需要使用新令牌重新配对。确定继续？")) return; await api.resetDeviceAuth(); setConnection({ configured: false }); setDevice(null); setApiOnline(null); }}>{t("settings.reset")}</button></div> : <><input value={apiBase} onChange={(event) => setApiBase(event.target.value)} placeholder={t("settings.api")} /><input type="password" value={token} onChange={(event) => setToken(event.target.value)} placeholder={t("settings.token")} /><button className="plain-button" onClick={async () => { const info = await api.configureConnection(apiBase, token); setConnection(info); setToken(""); await reconnect(); await onSaved(); }}>{t("settings.connect")}</button></>}</section>}
       <section>
         <label>{t("settings.shortcuts")}</label>
         <span>{t("settings.shortcutText")}</span>
@@ -960,7 +929,7 @@ function EditorModal({
   );
   const [startedAt, setStartedAt] = useState(
     modal.type === "entry"
-      ? toLocalDateTime(
+      ? beijingDateTimeInput(
           modal.entry?.startedAt
             ? new Date(modal.entry.startedAt)
             : new Date(Date.now() - 3600_000),
@@ -969,7 +938,7 @@ function EditorModal({
   );
   const [endedAt, setEndedAt] = useState(
     modal.type === "entry"
-      ? toLocalDateTime(
+      ? beijingDateTimeInput(
           modal.entry?.endedAt ? new Date(modal.entry.endedAt) : new Date(),
         )
       : "",
@@ -986,8 +955,8 @@ function EditorModal({
       else
         await save({
           taskId,
-          startedAt: new Date(startedAt).toISOString(),
-          endedAt: new Date(endedAt).toISOString(),
+          startedAt: parseBeijingDateTime(startedAt).toISOString(),
+          endedAt: parseBeijingDateTime(endedAt).toISOString(),
           note: description,
           revision: modal.entry?.revision,
         });
@@ -1132,11 +1101,11 @@ function EditorModal({
 }
 
 function dateLabel(date: Date) {
-  return new Intl.DateTimeFormat(getActiveLocale(), {
+  return formatBeijing(date, {
     month: "long",
     day: "numeric",
     weekday: "short",
-  }).format(date);
+  });
 }
 function formatShort(seconds: number) {
   const hours = Math.floor(seconds / 3600),
@@ -1145,69 +1114,29 @@ function formatShort(seconds: number) {
 }
 function timeRange(entry: Entry) {
   const format = (value: string) =>
-    new Date(value).toLocaleTimeString(getActiveLocale(), {
+    formatBeijing(value, {
       hour: "2-digit",
       minute: "2-digit",
     });
   return `${format(entry.startedAt)}–${entry.endedAt ? format(entry.endedAt) : t("entries.running")}`;
 }
-function toDateInput(date: Date) {
-  return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, "0")}-${String(date.getDate()).padStart(2, "0")}`;
-}
-function toLocalDateTime(date: Date) {
-  const offset = date.getTimezoneOffset() * 60_000;
-  return new Date(date.getTime() - offset).toISOString().slice(0, 16);
-}
-function reportBounds(
-  range: "day" | "week" | "month" | "custom",
-  from: string,
-  to: string,
-) {
-  const now = new Date();
-  let start = new Date(now),
-    end = new Date(now);
-  start.setHours(0, 0, 0, 0);
-  end.setHours(24, 0, 0, 0);
-  if (range === "week") start = new Date(start.getTime() - 6 * 864e5);
-  if (range === "month") start = new Date(now.getFullYear(), now.getMonth(), 1);
-  if (range === "custom") {
-    start = new Date(`${from}T00:00:00`);
-    end = new Date(`${to}T00:00:00`);
-    end.setDate(end.getDate() + 1);
-  }
-  return { start: start.getTime(), end: end.getTime() };
-}
 function reportDateBounds(
   range: "day" | "week" | "month" | "custom",
   customFrom: string,
   customTo: string,
-  timezone: string,
 ) {
   if (range === "custom") return { from: customFrom, to: customTo };
-  const parts = new Intl.DateTimeFormat("en-CA", {
-    timeZone: timezone,
-    year: "numeric",
-    month: "2-digit",
-    day: "2-digit",
-  }).formatToParts(new Date());
-  const number = (type: Intl.DateTimeFormatPartTypes) =>
-    Number(parts.find((part) => part.type === type)?.value);
-  const year = number("year"), month = number("month"), day = number("day");
-  const to = `${year}-${String(month).padStart(2, "0")}-${String(day).padStart(2, "0")}`;
+  const to = beijingDate();
   if (range === "day") return { from: to, to };
-  if (range === "month") return { from: `${year}-${String(month).padStart(2, "0")}-01`, to };
-  const start = new Date(Date.UTC(year, month - 1, day - 6));
-  return { from: start.toISOString().slice(0, 10), to };
+  if (range === "month") return { from: beijingMonthStart(to), to };
+  return { from: beijingWeekStart(to), to };
 }
 function downloadCsv(header: string[], rows: string[][], filename: string) {
-  const csv = "\uFEFF" + [header, ...rows].map((row) => row.map(csvCell).join(",")).join("\n");
+  const csv = createCsv(header, rows);
   const url = URL.createObjectURL(new Blob([csv], { type: "text/csv;charset=utf-8" }));
   const anchor = document.createElement("a");
   anchor.href = url;
   anchor.download = filename;
   anchor.click();
   URL.revokeObjectURL(url);
-}
-function csvCell(value: string) {
-  return `"${value.replaceAll('"', '""')}"`;
 }

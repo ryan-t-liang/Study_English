@@ -30,7 +30,7 @@ before(async () => {
   if (!enabled || !pool) return;
   await pool.query(
     `INSERT INTO time_tracker.users(id,display_name,timezone,locale)
-     VALUES($1,'V3 integration','America/New_York','en-US')`,
+     VALUES($1,'V3.1 integration','Asia/Shanghai','zh-CN')`,
     [userId],
   );
   await pool.query(
@@ -48,6 +48,7 @@ before(async () => {
     },
     stdio: ["ignore", "pipe", "pipe"],
   });
+  server.stderr?.pipe(process.stderr);
   for (let attempt = 0; attempt < 50; attempt += 1) {
     try {
       const response = await fetch(`${base}/health`, {
@@ -78,6 +79,28 @@ test("real PostgreSQL enforces timer, overlap, rollback and audit invariants", {
     headers: { "x-time-tracker-user": userId },
   });
   assert.equal(forged.status, 401, "production rejects a forged user header");
+  const forgedBody = await forged.json();
+  assert.equal(forgedBody.error.code, "AUTHENTICATION_FAILED");
+  assert.equal(typeof forgedBody.requestId, "string");
+  const invalidPage = await api("/api/entries?pageSize=51");
+  assert.equal(invalidPage.status, 400);
+  assert.equal(invalidPage.body.error.code, "INVALID_REQUEST");
+  const invalidJson = await fetch(`${base}/api/projects`, {
+    method: "POST",
+    headers: { "content-type": "application/json", authorization: `Bearer ${deviceToken}` },
+    body: "{",
+  });
+  assert.equal(invalidJson.status, 400);
+  assert.equal((await invalidJson.json()).error.code, "INVALID_REQUEST");
+  const initialTouch = await pool.query("SELECT last_used_at FROM time_tracker.device_tokens WHERE user_id=$1", [userId]);
+  await api("/api/dashboard");
+  const throttledTouch = await pool.query("SELECT last_used_at FROM time_tracker.device_tokens WHERE user_id=$1", [userId]);
+  assert.equal(new Date(throttledTouch.rows[0].last_used_at).toISOString(), new Date(initialTouch.rows[0].last_used_at).toISOString(), "last_used_at is not written on every request");
+  await pool.query("UPDATE time_tracker.device_tokens SET last_used_at=clock_timestamp()-interval '6 minutes' WHERE user_id=$1", [userId]);
+  const beforeRetouch = await pool.query("SELECT last_used_at FROM time_tracker.device_tokens WHERE user_id=$1", [userId]);
+  await api("/api/dashboard");
+  const afterRetouch = await pool.query("SELECT last_used_at FROM time_tracker.device_tokens WHERE user_id=$1", [userId]);
+  assert.ok(new Date(afterRetouch.rows[0].last_used_at) > new Date(beforeRetouch.rows[0].last_used_at), "last_used_at refreshes after five minutes");
   const project = await api("/api/projects", {
     method: "POST",
     body: JSON.stringify({ name: "Concurrency", color: "#5e5ce6" }),
@@ -196,10 +219,37 @@ test("real PostgreSQL enforces timer, overlap, rollback and audit invariants", {
   ]);
   assert.deepEqual(concurrentEdits.map((item) => item.status).sort(), [200, 409], "optimistic revision prevents lost updates");
 
-  const spring = await api("/api/reports?fromDate=2026-03-08&toDate=2026-03-08");
-  assert.equal((new Date(spring.body.rangeEnd).getTime() - new Date(spring.body.rangeStart).getTime()) / 3_600_000, 23, "spring DST day is 23 hours");
-  const fall = await api("/api/reports?fromDate=2026-11-01&toDate=2026-11-01");
-  assert.equal((new Date(fall.body.rangeEnd).getTime() - new Date(fall.body.rangeStart).getTime()) / 3_600_000, 25, "fall DST day is 25 hours");
+  const crossMidnight = await api("/api/entries", {
+    method: "POST",
+    body: JSON.stringify({ taskId: taskA.body.id, startedAt: "2025-12-02T15:30:00.000Z", endedAt: "2025-12-02T17:00:00.000Z", note: "北京时间跨午夜" }),
+  });
+  assert.equal(crossMidnight.status, 201);
+  const beijingDays = await api("/api/reports?fromDate=2025-12-02&toDate=2025-12-03");
+  assert.deepEqual(beijingDays.body.daily.map((item: { seconds: number }) => item.seconds), [1800, 3600]);
+
+  await pool.query(
+    `INSERT INTO time_tracker.time_entries(task_id,user_id,started_at,ended_at,stop_reason,note)
+     SELECT $1,$2,'2024-01-01T00:00:00Z'::timestamptz + (n*interval '2 minutes'),
+            '2024-01-01T00:00:00Z'::timestamptz + (n*interval '2 minutes') + interval '1 minute',
+            'adjustment','分页测试 '||n
+       FROM generate_series(0,204) n`,
+    [taskA.body.id, userId],
+  );
+  const pageOne = await api("/api/entries?from=2024-01-01T00:00:00.000Z&to=2024-02-01T00:00:00.000Z&pageSize=50");
+  assert.equal(pageOne.status, 200, JSON.stringify(pageOne.body));
+  assert.equal(pageOne.body.entries.length, 50);
+  assert.equal(pageOne.body.totalCount, 205);
+  assert.equal(pageOne.body.totalSeconds, 205 * 60);
+  await pool.query(
+    `INSERT INTO time_tracker.time_entries(task_id,user_id,started_at,ended_at,stop_reason,note)
+     VALUES($1,$2,'2024-01-31T00:00:00Z','2024-01-31T00:01:00Z','adjustment','快照后新增')`,
+    [taskA.body.id, userId],
+  );
+  const pageTwo = await api(`/api/entries?from=2024-01-01T00:00:00.000Z&to=2024-02-01T00:00:00.000Z&pageSize=50&cursor=${encodeURIComponent(pageOne.body.nextCursor)}&snapshot=${encodeURIComponent(pageOne.body.snapshotAt)}`);
+  assert.equal(pageTwo.body.entries.length, 50);
+  assert.equal(pageTwo.body.totalCount, 205, "snapshot keeps totals stable after a new record");
+  const ids = new Set([...pageOne.body.entries, ...pageTwo.body.entries].map((entry: { id: string }) => entry.id));
+  assert.equal(ids.size, 100, "keyset pagination has no duplicates");
 
   const archiveProject = await api("/api/projects", {
     method: "POST",
@@ -230,4 +280,8 @@ test("real PostgreSQL enforces timer, overlap, rollback and audit invariants", {
   for (const action of ["project.create", "task.create", "timer.start", "timer.switch", "timer.stop", "task.complete", "task.reopen", "time_entry.create", "time_entry.delete", "project.archive"]) {
     assert.ok(actionSet.has(action), `audit contains ${action}`);
   }
+  const device = await api("/api/device");
+  assert.equal(device.status, 200);
+  assert.equal((await api("/api/device", { method: "DELETE" })).status, 200);
+  assert.equal((await api("/api/dashboard")).status, 401, "revoked device token is immediately rejected");
 });

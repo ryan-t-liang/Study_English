@@ -4,7 +4,7 @@ import {
   type ServerResponse,
 } from "node:http";
 import { URL } from "node:url";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { z } from "zod";
 import { createPool } from "./db.ts";
 import {
@@ -27,6 +27,15 @@ const id = z.string().uuid();
 const bodySchema = z.record(z.string(), z.unknown());
 const projectStatus = z.enum(["active", "archived"]);
 const taskStatus = z.enum(["open", "completed", "archived"]);
+const entryCursor = z.object({ startedAt: z.string().datetime(), id: z.string().uuid() });
+function encodeCursor(row: { startedAt: Date | string; id: string }) {
+  return Buffer.from(JSON.stringify({ startedAt: new Date(row.startedAt).toISOString(), id: row.id })).toString("base64url");
+}
+function decodeCursor(value: string | null) {
+  if (!value) return null;
+  try { return entryCursor.parse(JSON.parse(Buffer.from(value, "base64url").toString("utf8"))); }
+  catch { throw Object.assign(new Error("Invalid pagination cursor"), { status: 400 }); }
+}
 
 function send(res: ServerResponse, status: number, data: unknown) {
   res.writeHead(status, {
@@ -41,9 +50,14 @@ async function readBody(req: IncomingMessage) {
   for await (const chunk of req) {
     raw += chunk;
     if (raw.length > 100_000)
-      throw Object.assign(new Error("Body too large"), { status: 413 });
+      throw Object.assign(new Error("Body too large"), { status: 400 });
   }
-  return bodySchema.parse(raw ? JSON.parse(raw) : {});
+  try {
+    return bodySchema.parse(raw ? JSON.parse(raw) : {});
+  } catch (error) {
+    if (error instanceof z.ZodError) throw error;
+    throw Object.assign(new Error("Invalid JSON body"), { status: 400 });
+  }
 }
 async function userId(req: IncomingMessage) {
   if (authMode === "development") {
@@ -58,10 +72,15 @@ async function userId(req: IncomingMessage) {
     throw Object.assign(new Error("Authentication required"), { status: 401 });
   const tokenHash = createHash("sha256").update(authorization.slice(7)).digest("hex");
   const result = await pool.query(
-    `UPDATE time_tracker.device_tokens
-        SET last_used_at=clock_timestamp()
-      WHERE token_hash=$1 AND revoked_at IS NULL
-      RETURNING user_id`,
+    `WITH matched AS (
+       SELECT id,user_id,last_used_at FROM time_tracker.device_tokens
+        WHERE token_hash=$1 AND revoked_at IS NULL
+     ), touched AS (
+       UPDATE time_tracker.device_tokens d SET last_used_at=clock_timestamp()
+        FROM matched m WHERE d.id=m.id
+          AND (m.last_used_at IS NULL OR m.last_used_at<clock_timestamp()-interval '5 minutes')
+       RETURNING d.id
+     ) SELECT user_id FROM matched`,
     [tokenHash],
   );
   if (!result.rowCount)
@@ -77,21 +96,46 @@ async function route(req: IncomingMessage, res: ServerResponse) {
   }
   const uid = await userId(req);
 
+  if (url.pathname === "/api/device" && req.method === "GET") {
+    const tokenHash = createHash("sha256").update((req.headers.authorization ?? "").slice(7)).digest("hex");
+    const result = await pool.query(
+      `SELECT id,label,created_at AS "createdAt",last_used_at AS "lastUsedAt"
+         FROM time_tracker.device_tokens
+        WHERE user_id=$1 AND token_hash=$2 AND revoked_at IS NULL`,
+      [uid, tokenHash],
+    );
+    if (!result.rowCount) throw Object.assign(new Error("Device not found"), { status: 404 });
+    return send(res, 200, result.rows[0]);
+  }
+  if (url.pathname === "/api/device" && req.method === "DELETE") {
+    const tokenHash = createHash("sha256").update((req.headers.authorization ?? "").slice(7)).digest("hex");
+    await withUserTransaction(pool, uid, async (client) => {
+      const before = await client.query(
+        `SELECT id,label,created_at,last_used_at FROM time_tracker.device_tokens
+          WHERE user_id=$1 AND token_hash=$2 AND revoked_at IS NULL FOR UPDATE`,
+        [uid, tokenHash],
+      );
+      if (!before.rowCount) throw Object.assign(new Error("Device not found"), { status: 404 });
+      const revokedAt = await databaseNow(client);
+      await client.query(`UPDATE time_tracker.device_tokens SET revoked_at=$3 WHERE user_id=$1 AND token_hash=$2`, [uid, tokenHash, revokedAt]);
+      await writeAudit(client, uid, "device.revoke", "device_token", before.rows[0].id, before.rows[0], { revokedAt });
+    });
+    return send(res, 200, { revoked: true });
+  }
+
   if (url.pathname === "/api/profile" && req.method === "GET") {
     const result = await pool.query(
       `SELECT id,display_name AS "displayName",timezone,locale
          FROM time_tracker.users WHERE id=$1`,
       [uid],
     );
-    if (!result.rowCount) return send(res, 404, { error: "User not found" });
+    if (!result.rowCount) throw Object.assign(new Error("User not found"), { status: 404 });
     return send(res, 200, result.rows[0]);
   }
   if (url.pathname === "/api/profile" && req.method === "PATCH") {
     const body = await readBody(req);
-    const timezone = z.string().min(1).max(80).parse(body.timezone);
-    try { new Intl.DateTimeFormat("en", { timeZone: timezone }).format(); }
-    catch { throw Object.assign(new Error("Invalid IANA timezone"), { status: 400 }); }
-    const locale = z.enum(["zh-CN", "en-US"]).parse(body.locale);
+    const timezone = z.literal("Asia/Shanghai").parse(body.timezone);
+    const locale = z.literal("zh-CN").parse(body.locale);
     const profile = await withUserTransaction(pool, uid, async (client) => {
       const before = await client.query(`SELECT * FROM time_tracker.users WHERE id=$1 FOR UPDATE`, [uid]);
       const changedAt = await databaseNow(client);
@@ -109,11 +153,11 @@ async function route(req: IncomingMessage, res: ServerResponse) {
     const [projects, running, today, clock] = await Promise.all([
       pool.query(
         `WITH bounds AS (
-        SELECT date_trunc('day',now() AT TIME ZONE timezone) AT TIME ZONE timezone AS day_start,
-        (date_trunc('day',now() AT TIME ZONE timezone)+interval '1 day') AT TIME ZONE timezone AS day_end FROM time_tracker.users WHERE id=$1
+        SELECT date_trunc('day',clock_timestamp() AT TIME ZONE 'Asia/Shanghai') AT TIME ZONE 'Asia/Shanghai' AS day_start,
+        (date_trunc('day',clock_timestamp() AT TIME ZONE 'Asia/Shanghai')+interval '1 day') AT TIME ZONE 'Asia/Shanghai' AS day_end FROM time_tracker.users WHERE id=$1
       ), task_stats AS (
-        SELECT t.id, COALESCE(SUM(EXTRACT(EPOCH FROM (LEAST(COALESCE(e.ended_at,now()),b.day_end)-GREATEST(e.started_at,b.day_start)))) FILTER (WHERE e.started_at<b.day_end AND COALESCE(e.ended_at,now())>b.day_start),0)::int AS today_seconds,
-          COALESCE(SUM(EXTRACT(EPOCH FROM (COALESCE(e.ended_at,now())-e.started_at))),0)::int AS total_seconds,
+        SELECT t.id, COALESCE(SUM(EXTRACT(EPOCH FROM (LEAST(COALESCE(e.ended_at,clock_timestamp()),b.day_end)-GREATEST(e.started_at,b.day_start)))) FILTER (WHERE e.started_at<b.day_end AND COALESCE(e.ended_at,clock_timestamp())>b.day_start),0)::int AS today_seconds,
+          COALESCE(SUM(EXTRACT(EPOCH FROM (COALESCE(e.ended_at,clock_timestamp())-e.started_at))),0)::int AS total_seconds,
           MAX(e.started_at) AS last_started_at
         FROM time_tracker.tasks t CROSS JOIN bounds b LEFT JOIN time_tracker.time_entries e ON e.task_id=t.id AND e.user_id=$1 WHERE t.owner_id=$1 GROUP BY t.id
       ) SELECT p.id,p.name,p.description,p.color,p.status,
@@ -124,9 +168,9 @@ async function route(req: IncomingMessage, res: ServerResponse) {
       ),
       getRunning(pool, uid),
       pool.query(
-        `WITH bounds AS (SELECT date_trunc('day',now() AT TIME ZONE timezone) AT TIME ZONE timezone AS day_start,(date_trunc('day',now() AT TIME ZONE timezone)+interval '1 day') AT TIME ZONE timezone AS day_end FROM time_tracker.users WHERE id=$1)
-      SELECT COALESCE(SUM(EXTRACT(EPOCH FROM (LEAST(COALESCE(e.ended_at,now()),b.day_end)-GREATEST(e.started_at,b.day_start)))),0)::int AS seconds
-      FROM time_tracker.time_entries e CROSS JOIN bounds b WHERE e.user_id=$1 AND e.started_at<b.day_end AND COALESCE(e.ended_at,now())>b.day_start`,
+        `WITH bounds AS (SELECT date_trunc('day',clock_timestamp() AT TIME ZONE 'Asia/Shanghai') AT TIME ZONE 'Asia/Shanghai' AS day_start,(date_trunc('day',clock_timestamp() AT TIME ZONE 'Asia/Shanghai')+interval '1 day') AT TIME ZONE 'Asia/Shanghai' AS day_end FROM time_tracker.users WHERE id=$1)
+      SELECT COALESCE(SUM(EXTRACT(EPOCH FROM (LEAST(COALESCE(e.ended_at,clock_timestamp()),b.day_end)-GREATEST(e.started_at,b.day_start)))),0)::int AS seconds
+      FROM time_tracker.time_entries e CROSS JOIN bounds b WHERE e.user_id=$1 AND e.started_at<b.day_end AND COALESCE(e.ended_at,clock_timestamp())>b.day_start`,
         [uid],
       ),
       pool.query("SELECT clock_timestamp() AS now"),
@@ -234,28 +278,54 @@ async function route(req: IncomingMessage, res: ServerResponse) {
       to = url.searchParams.get("to");
     const projectId = url.searchParams.get("projectId");
     const taskId = url.searchParams.get("taskId");
-    const state = url.searchParams.get("state");
     const reason = url.searchParams.get("reason");
+    const pageSize = z.coerce.number().refine((value) => [50, 100, 200].includes(value)).parse(url.searchParams.get("pageSize") ?? "50");
+    const cursor = decodeCursor(url.searchParams.get("cursor"));
+    const requestedSnapshot = url.searchParams.get("snapshot");
+    if (requestedSnapshot) z.string().datetime().parse(requestedSnapshot);
     if (projectId) id.parse(projectId);
     if (taskId) id.parse(taskId);
-    if (state && !["running", "ended"].includes(state)) throw Object.assign(new Error("Invalid entry state"), { status: 400 });
     if (reason) z.enum(["manual", "switch", "adjustment", "complete"]).parse(reason);
-    const result = await pool.query(
+    const snapshot = requestedSnapshot ?? (await pool.query("SELECT clock_timestamp() AS now")).rows[0].now.toISOString();
+    const values = [uid, from, to, projectId, taskId, reason, cursor?.startedAt ?? null, cursor?.id ?? null, snapshot];
+    const totalsValues = [uid, from, to, projectId, taskId, reason, snapshot];
+    const where = `e.user_id=$1 AND e.created_at<=$9::timestamptz
+          AND ($2::timestamptz IS NULL OR COALESCE(e.ended_at,$9::timestamptz)>$2::timestamptz)
+          AND ($3::timestamptz IS NULL OR e.started_at<$3::timestamptz)
+          AND ($4::uuid IS NULL OR p.id=$4::uuid)
+          AND ($5::uuid IS NULL OR t.id=$5::uuid)
+          AND ($6::text IS NULL OR e.stop_reason::text=$6)`;
+    const [result, totals] = await Promise.all([pool.query(
       `SELECT e.id,e.started_at AS "startedAt",e.ended_at AS "endedAt",e.stop_reason AS "stopReason",e.note,e.revision,t.id AS "taskId",t.name AS "taskName",p.id AS "projectId",p.name AS "projectName",p.color
          FROM time_tracker.time_entries e
          JOIN time_tracker.tasks t ON (t.id,t.owner_id)=(e.task_id,e.user_id)
          JOIN time_tracker.projects p ON (p.id,p.owner_id)=(t.project_id,t.owner_id)
-        WHERE e.user_id=$1
-          AND ($2::timestamptz IS NULL OR COALESCE(e.ended_at,clock_timestamp())>$2::timestamptz)
-          AND ($3::timestamptz IS NULL OR e.started_at<$3::timestamptz)
-          AND ($4::uuid IS NULL OR p.id=$4::uuid)
-          AND ($5::uuid IS NULL OR t.id=$5::uuid)
-          AND ($6::text IS NULL OR ($6='running' AND e.ended_at IS NULL) OR ($6='ended' AND e.ended_at IS NOT NULL))
-          AND ($7::text IS NULL OR e.stop_reason::text=$7)
-        ORDER BY e.started_at DESC LIMIT 5000`,
-      [uid, from, to, projectId, taskId, state, reason],
-    );
-    return send(res, 200, { entries: result.rows });
+        WHERE ${where}
+          AND ($7::timestamptz IS NULL OR (e.started_at,e.id)<($7::timestamptz,$8::uuid))
+        ORDER BY e.started_at DESC,e.id DESC LIMIT ${pageSize + 1}`,
+      values,
+    ), pool.query(
+      `SELECT count(*)::int AS "totalCount",
+              COALESCE(SUM(EXTRACT(EPOCH FROM (
+                LEAST(COALESCE(e.ended_at,$7::timestamptz),COALESCE($3::timestamptz,$7::timestamptz))-
+                GREATEST(e.started_at,COALESCE($2::timestamptz,e.started_at))
+              ))),0)::int AS "totalSeconds"
+         FROM time_tracker.time_entries e
+         JOIN time_tracker.tasks t ON (t.id,t.owner_id)=(e.task_id,e.user_id)
+         JOIN time_tracker.projects p ON (p.id,p.owner_id)=(t.project_id,t.owner_id)
+        WHERE ${where.replaceAll("$9", "$7")}`,
+      totalsValues,
+    )]);
+    const hasMore = result.rows.length > pageSize;
+    const entries = result.rows.slice(0, pageSize);
+    return send(res, 200, {
+      entries,
+      pageSize,
+      totalCount: totals.rows[0].totalCount,
+      totalSeconds: totals.rows[0].totalSeconds,
+      snapshotAt: snapshot,
+      nextCursor: hasMore ? encodeCursor(entries[entries.length - 1]) : null,
+    });
   }
 
   if (url.pathname === "/api/reports" && req.method === "GET") {
@@ -266,12 +336,10 @@ async function route(req: IncomingMessage, res: ServerResponse) {
     const projectId = url.searchParams.get("projectId");
     if (projectId) id.parse(projectId);
     const result = await pool.query(
-      `WITH profile AS (
-         SELECT timezone FROM time_tracker.users WHERE id=$1
-       ), bounds AS (
-         SELECT ($2::date)::timestamp without time zone AT TIME ZONE timezone AS range_start,
-                (($3::date + 1)::timestamp without time zone) AT TIME ZONE timezone AS range_end,
-                timezone FROM profile
+      `WITH bounds AS (
+         SELECT ($2::date)::timestamp without time zone AT TIME ZONE 'Asia/Shanghai' AS range_start,
+                (($3::date + 1)::timestamp without time zone) AT TIME ZONE 'Asia/Shanghai' AS range_end,
+                'Asia/Shanghai'::text AS timezone
        ), scoped AS (
          SELECT e.*,t.name AS task_name,p.id AS project_id,p.name AS project_name,p.color,
                 GREATEST(e.started_at,b.range_start) AS clipped_start,
@@ -369,7 +437,7 @@ async function route(req: IncomingMessage, res: ServerResponse) {
     });
     return send(res, 200, { deleted: true });
   }
-  return send(res, 404, { error: "Not found" });
+  throw Object.assign(new Error("Not found"), { status: 404 });
 }
 
 const server = createServer((req, res) => {
@@ -386,11 +454,15 @@ const server = createServer((req, res) => {
     res.setHeader("vary", "Origin");
   }
   return route(req, res).catch((error) => {
-    console.error(error instanceof Error ? error.message : "Request failed");
+    const requestId = randomUUID();
     const overlap = error?.code === "23P01";
-    send(res, overlap ? 409 : Number(error?.status) || 400, {
-      error: overlap ? "Time entry overlaps another record" : error instanceof Error ? error.message : "Request failed",
-    });
+    const status = overlap ? 409 : Number(error?.status) || (error instanceof z.ZodError ? 400 : 500);
+    const code = status === 400 ? "INVALID_REQUEST" : status === 401 ? "AUTHENTICATION_FAILED" : status === 403 ? "OPERATION_FORBIDDEN" : status === 404 ? "NOT_FOUND" : status === 409 ? "CONFLICT" : "INTERNAL_ERROR";
+    const detail = error instanceof Error ? error.message : "Unknown error";
+    const knownConflict = detail.includes("overlap") ? "工时与已有记录重叠" : detail.includes("Stop the running task") ? "请先停止正在计时的任务" : detail.includes("changed by another") ? "记录已被其他操作修改，请刷新后重试" : detail.includes("Only open tasks") ? "只能启动活动项目中的未完成任务" : null;
+    const message = knownConflict ?? (status === 400 ? "请求参数不正确" : status === 401 ? "设备认证失败，请重新配对" : status === 403 ? "当前操作不允许" : status === 404 ? "请求的数据不存在" : status === 409 ? "操作冲突，请刷新后重试" : "服务暂时不可用，请稍后重试");
+    console.error(JSON.stringify({ requestId,method:req.method,path:req.url,status,code,detail }));
+    send(res, status, { error: { code, message }, requestId });
   });
 });
 server.listen(port, host, () =>

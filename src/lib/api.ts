@@ -1,4 +1,4 @@
-import type { Dashboard, Entry } from "../types";
+import type { Dashboard, DeviceInfo, EntryPage } from "../types";
 import { invoke } from "@tauri-apps/api/core";
 const base = import.meta.env.VITE_API_BASE_URL ?? "http://127.0.0.1:4318";
 const user = "00000000-0000-4000-8000-000000000001";
@@ -10,17 +10,13 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
       body: typeof init?.body === "string" ? JSON.parse(init.body) : null,
     });
   }
-  const r = await fetch(base + path, {
-    ...init,
-    headers: {
-      "content-type": "application/json",
-      "x-time-tracker-user": user,
-      ...init?.headers,
-    },
-  });
+  let r: Response;
+  try {
+    r = await fetch(base + path, { ...init, headers: { "content-type": "application/json", "x-time-tracker-user": user, ...init?.headers } });
+  } catch { throw new Error("连接异常，请检查网络后重试"); }
   if (!r.ok) {
     const b = await r.json().catch(() => ({}));
-    throw new Error(b.error ?? `请求失败 (${r.status})`);
+    throw new Error(b.error?.message ?? b.error ?? `请求失败（${r.status}）`);
   }
   return r.json();
 }
@@ -29,11 +25,26 @@ export const api = {
   configureConnection: (apiBase: string, token: string) =>
     invoke<{ configured: boolean; apiBase?: string }>("configure_connection", { apiBase, token }),
   clearConnection: () => invoke<void>("clear_connection"),
-  profile: () => request<{ id: string; displayName: string; timezone: string; locale: "zh-CN" | "en-US" }>("/api/profile"),
-  updateProfile: (body: { timezone: string; locale: "zh-CN" | "en-US" }) =>
-    request("/api/profile", { method: "PATCH", body: JSON.stringify(body) }),
+  profile: () => request<{ id: string; displayName: string; timezone: "Asia/Shanghai"; locale: "zh-CN" }>("/api/profile"),
+  device: () => request<DeviceInfo>("/api/device"),
+  resetDeviceAuth: () => invoke<void>("reset_device_auth"),
   dashboard: () => request<Dashboard>("/api/dashboard"),
-  entries: (query = "") => request<{ entries: Entry[] }>(`/api/entries${query}`),
+  entries: (query = "") => request<EntryPage>(`/api/entries${query}`),
+  allEntries: async (query = "") => {
+    const params = new URLSearchParams(query.startsWith("?") ? query.slice(1) : query);
+    params.set("pageSize", "200");
+    const entries: EntryPage["entries"] = [];
+    let snapshot = "", cursor = "";
+    do {
+      if (snapshot) params.set("snapshot", snapshot);
+      if (cursor) params.set("cursor", cursor); else params.delete("cursor");
+      const page = await request<EntryPage>(`/api/entries?${params}`);
+      snapshot = page.snapshotAt;
+      cursor = page.nextCursor ?? "";
+      entries.push(...page.entries);
+    } while (cursor);
+    return entries;
+  },
   reports: (query: string) => request<import("../types").ReportData>(`/api/reports?${query}`),
   createProject: (body: {
     name: string;

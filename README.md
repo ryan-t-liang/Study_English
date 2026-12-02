@@ -4,7 +4,7 @@ Tauri + React + TypeScript 桌面工时工具。正式数据通过 HTTPS Node AP
 
 ## 架构
 
-- `src/`：今日计时、项目、记录筛选/分组/CSV、统计、时区、语言和设置。
+- `src/`：今日计时、项目、服务端分页记录、全量筛选 CSV、北京时间统计和设置。
 - `server/`：设备认证、API、数据库事务和审计。
 - `migrations/`：有迁移账本的增量 PostgreSQL Migration。
 - `src-tauri/`：Keychain API 代理、macOS 窗口、Menu Bar、开机启动和关闭到菜单栏。
@@ -42,4 +42,4 @@ npm run desktop:build
 
 DMG 位于 `src-tauri/target/release/bundle/dmg/`。当前使用 ad-hoc 签名，可做受控安装；公开分发仍需 Apple Developer ID 与 notarization。
 
-完整 V3 交付、架构、Migration、测试和剩余限制见 [docs/V3-RELEASE-2026-12-02.md](docs/V3-RELEASE-2026-12-02.md)。
+V3.1 的修改、Migration、测试和剩余限制见 [docs/V3.1-RELEASE-2026-12-02.md](docs/V3.1-RELEASE-2026-12-02.md)。
