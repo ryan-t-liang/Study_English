@@ -1,4 +1,4 @@
-import type { Dashboard, DeviceInfo, EntryPage } from "../types";
+import type { Dashboard, DeviceInfo, EntryPage, ResetDeviceAuthResult } from "../types";
 import { invoke } from "@tauri-apps/api/core";
 const base = import.meta.env.VITE_API_BASE_URL ?? "http://127.0.0.1:4318";
 const user = "00000000-0000-4000-8000-000000000001";
@@ -27,7 +27,8 @@ export const api = {
   clearConnection: () => invoke<void>("clear_connection"),
   profile: () => request<{ id: string; displayName: string; timezone: "Asia/Shanghai"; locale: "zh-CN" }>("/api/profile"),
   device: () => request<DeviceInfo>("/api/device"),
-  resetDeviceAuth: () => invoke<void>("reset_device_auth"),
+  resetDeviceAuth: () => invoke<ResetDeviceAuthResult>("reset_device_auth"),
+  requestMenuSync: () => invoke<void>("request_menu_sync"),
   dashboard: () => request<Dashboard>("/api/dashboard"),
   entries: (query = "") => request<EntryPage>(`/api/entries${query}`),
   allEntries: async (query = "") => {

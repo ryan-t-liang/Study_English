@@ -18,11 +18,16 @@ struct Connection { api_base: String, token: String }
 #[serde(rename_all = "camelCase")]
 struct ConnectionInfo { configured: bool, api_base: Option<String> }
 
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ResetDeviceAuthResult { local_cleared: bool, server_revoked: bool, message: String }
+
 #[derive(Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Running { task_name: String, task_id: String, started_at: String }
 #[derive(Clone, Deserialize)]
-struct Task { id: String, name: String, status: String }
+#[serde(rename_all = "camelCase")]
+struct Task { id: String, name: String, status: String, last_started_at: Option<String> }
 #[derive(Clone, Deserialize)]
 struct Project { name: String, tasks: Vec<Task> }
 #[derive(Clone, Deserialize)]
@@ -114,13 +119,29 @@ async fn api_request(method: String, path: String, body: Option<Value>) -> Resul
 }
 
 #[tauri::command]
-async fn reset_device_auth() -> Result<(), String> {
-  let connection = load_connection()?.ok_or("当前设备尚未配对")?;
-  send(&connection, "DELETE", "/api/device", None).await?;
-  clear_connection()?;
-  SYNC_REQUESTED.store(true, Ordering::Release);
-  Ok(())
+async fn reset_device_auth() -> ResetDeviceAuthResult {
+  let connection = load_connection().ok().flatten();
+  let server_revoked = match connection {
+    Some(value) => send(&value, "DELETE", "/api/device", None).await.is_ok(),
+    None => false,
+  };
+  let local_cleared = clear_connection().is_ok();
+  if local_cleared { SYNC_REQUESTED.store(true, Ordering::Release); }
+  reset_device_auth_result(local_cleared, server_revoked)
 }
+
+fn reset_device_auth_result(local_cleared: bool, server_revoked: bool) -> ResetDeviceAuthResult {
+  let message = match (local_cleared, server_revoked) {
+    (true, true) => "本地令牌已清除，服务端令牌已撤销。".into(),
+    (true, false) => "本地令牌已清除；服务端撤销失败或不可用，请在网络恢复后使用新令牌重新配对。".into(),
+    (false, true) => "服务端令牌已撤销，但本地 Keychain 清除失败，请重试本地清除。".into(),
+    (false, false) => "本地 Keychain 清除失败，服务端令牌也未撤销，请重试。".into(),
+  };
+  ResetDeviceAuthResult { local_cleared, server_revoked, message }
+}
+
+#[tauri::command]
+fn request_menu_sync() { SYNC_REQUESTED.store(true, Ordering::Release); }
 
 fn post(path: String) {
   tauri::async_runtime::spawn(async move {
@@ -138,10 +159,78 @@ fn elapsed(value: &str) -> String {
   format!("{:02}:{:02}:{:02}", seconds / 3600, (seconds % 3600) / 60, seconds % 60)
 }
 
+fn recent_tasks(data: &Dashboard) -> Vec<(&Project, &Task)> {
+  let mut tasks: Vec<_> = data.projects.iter().flat_map(|project|
+    project.tasks.iter().filter(|task| task.status == "open").map(move |task| (project, task)))
+    .filter(|(_, task)| data.running.as_ref().map(|running| running.task_id.as_str()) != Some(task.id.as_str()))
+    .collect();
+  tasks.sort_by(|(_, left), (_, right)| right.last_started_at.cmp(&left.last_started_at).then_with(|| left.id.cmp(&right.id)));
+  tasks.truncate(5);
+  tasks
+}
+
+fn menu_signature(dashboard: &Option<Dashboard>, offline: bool) -> String {
+  match dashboard {
+    Some(data) => {
+      let running = data.running.as_ref().map(|item| format!("{}:{}", item.task_id, item.task_name)).unwrap_or_else(|| "idle".into());
+      let recent = recent_tasks(data).into_iter().map(|(project, task)| format!("{}:{}:{}", project.name, task.id, task.name)).collect::<Vec<_>>().join("|");
+      format!("{running};offline={offline};recent={recent}")
+    },
+    None => format!("unavailable;offline={offline}"),
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  fn task(id: &str, last_started_at: Option<&str>) -> Task {
+    Task { id: id.into(), name: format!("任务{id}"), status: "open".into(), last_started_at: last_started_at.map(str::to_string) }
+  }
+
+  #[test]
+  fn recent_tasks_are_globally_sorted_stable_and_limited() {
+    let dashboard = Dashboard {
+      running: None,
+      projects: vec![
+        Project { name: "项目一".into(), tasks: vec![task("a", Some("2026-01-01T01:00:00Z")), task("z", None), task("c", Some("2026-01-03T01:00:00Z"))] },
+        Project { name: "项目二".into(), tasks: vec![task("b", Some("2026-01-02T01:00:00Z")), task("d", Some("2026-01-03T01:00:00Z")), task("e", Some("2025-12-31T01:00:00Z")), task("f", None)] },
+      ],
+    };
+    let ids: Vec<_> = recent_tasks(&dashboard).into_iter().map(|(_, item)| item.id.as_str()).collect();
+    assert_eq!(ids, vec!["c", "d", "b", "a", "e"]);
+  }
+
+  #[test]
+  fn menu_signature_changes_only_for_structural_state() {
+    let dashboard = Some(Dashboard { running: None, projects: vec![Project { name: "项目".into(), tasks: vec![task("a", None)] }] });
+    assert_eq!(menu_signature(&dashboard, false), menu_signature(&dashboard, false));
+    assert_ne!(menu_signature(&dashboard, false), menu_signature(&dashboard, true));
+  }
+
+  #[test]
+  fn device_reset_reports_local_and_server_outcomes_separately() {
+    let offline = reset_device_auth_result(true, false);
+    assert!(offline.local_cleared);
+    assert!(!offline.server_revoked);
+    assert!(offline.message.contains("本地令牌已清除"));
+    let remote_only = reset_device_auth_result(false, true);
+    assert!(!remote_only.local_cleared);
+    assert!(remote_only.server_revoked);
+  }
+
+  #[test]
+  fn explicit_menu_sync_sets_the_immediate_refresh_flag() {
+    SYNC_REQUESTED.store(false, Ordering::Release);
+    request_menu_sync();
+    assert!(SYNC_REQUESTED.swap(false, Ordering::AcqRel));
+  }
+}
+
 pub fn run() {
   tauri::Builder::default()
     .plugin(tauri_plugin_autostart::Builder::new().build())
-    .invoke_handler(tauri::generate_handler![api_request, connection_info, configure_connection, clear_connection, reset_device_auth])
+    .invoke_handler(tauri::generate_handler![api_request, connection_info, configure_connection, clear_connection, reset_device_auth, request_menu_sync])
     .setup(|app| {
       let initial = Menu::new(app)?;
       initial.append(&MenuItem::with_id(app, "open", "打开时光", true, None::<&str>)?)?;
@@ -164,6 +253,8 @@ pub fn run() {
         let mut dashboard: Option<Dashboard> = None;
         let mut offline = false;
         let mut last_sync = Instant::now() - Duration::from_secs(15);
+        let mut structural_signature = String::new();
+        let mut current_item = None;
         loop {
           if SYNC_REQUESTED.swap(false, Ordering::AcqRel) || last_sync.elapsed() >= Duration::from_secs(15) {
             last_sync = Instant::now();
@@ -175,40 +266,56 @@ pub fn run() {
               _ => { dashboard = None; offline = true; },
             }
           }
-          let menu = Menu::new(&handle)?;
-          menu.append(&MenuItem::with_id(&handle, "open", "打开主窗口", true, None::<&str>)?)?;
-          menu.append(&PredefinedMenuItem::separator(&handle)?)?;
+          let next_signature = menu_signature(&dashboard, offline);
+          if next_signature != structural_signature {
+            let menu = Menu::new(&handle)?;
+            menu.append(&MenuItem::with_id(&handle, "open", "打开主窗口", true, None::<&str>)?)?;
+            menu.append(&PredefinedMenuItem::separator(&handle)?)?;
+            current_item = None;
+            if let Some(data) = &dashboard {
+              if let Some(running) = &data.running {
+                let label = format!("{}  {}", running.task_name, elapsed(&running.started_at));
+                let item = MenuItem::with_id(&handle, "current", &label, false, None::<&str>)?;
+                menu.append(&item)?;
+                current_item = Some(item);
+                menu.append(&MenuItem::with_id(&handle, "stop", "停止计时", true, None::<&str>)?)?;
+              } else {
+                menu.append(&MenuItem::with_id(&handle, "idle", "当前未在计时", false, None::<&str>)?)?;
+              }
+              let recent = recent_tasks(data);
+              if !recent.is_empty() {
+                menu.append(&PredefinedMenuItem::separator(&handle)?)?;
+                menu.append(&MenuItem::with_id(&handle, "recent", "最近任务", false, None::<&str>)?)?;
+                for (project, task) in recent {
+                  menu.append(&MenuItem::with_id(&handle, format!("task:{}", task.id), format!("{} · {}", project.name, task.name), true, None::<&str>)?)?;
+                }
+              }
+              if offline {
+                menu.append(&PredefinedMenuItem::separator(&handle)?)?;
+                menu.append(&MenuItem::with_id(&handle, "offline", "连接异常 · 保留上次计时状态", false, None::<&str>)?)?;
+              }
+            } else {
+              menu.append(&MenuItem::with_id(&handle, "offline", "工时服务离线或未配置", false, None::<&str>)?)?;
+            }
+            menu.append(&PredefinedMenuItem::separator(&handle)?)?;
+            menu.append(&MenuItem::with_id(&handle, "quit", "退出", true, None::<&str>)?)?;
+            let _ = tray.set_menu(Some(menu));
+            structural_signature = next_signature;
+          }
           if let Some(data) = &dashboard {
             if let Some(running) = &data.running {
               let label = format!("{}  {}", running.task_name, elapsed(&running.started_at));
-              menu.append(&MenuItem::with_id(&handle, "current", &label, false, None::<&str>)?)?;
-              menu.append(&MenuItem::with_id(&handle, "stop", "停止计时", true, None::<&str>)?)?;
-              let _ = tray.set_title(Some(&label)); let _ = tray.set_tooltip(Some(&format!("时光 · {label}")));
+              if let Some(item) = &current_item { let _ = item.set_text(&label); }
+              let _ = tray.set_title(Some(&label));
+              let _ = tray.set_tooltip(Some(&format!("时光 · {label}")));
             } else {
-              menu.append(&MenuItem::with_id(&handle, "idle", "当前未在计时", false, None::<&str>)?)?;
-              let _ = tray.set_title(Some("时光")); let _ = tray.set_tooltip(Some("时光 · 未在计时"));
-            }
-            let recent: Vec<(&Project, &Task)> = data.projects.iter().flat_map(|project|
-              project.tasks.iter().filter(|task| task.status == "open").map(move |task| (project, task)))
-              .filter(|(_, task)| data.running.as_ref().map(|running| running.task_id.as_str()) != Some(task.id.as_str())).take(5).collect();
-            if !recent.is_empty() {
-              menu.append(&PredefinedMenuItem::separator(&handle)?)?;
-              menu.append(&MenuItem::with_id(&handle, "recent", "最近任务", false, None::<&str>)?)?;
-              for (project, task) in recent {
-                menu.append(&MenuItem::with_id(&handle, format!("task:{}", task.id), format!("{} · {}", project.name, task.name), true, None::<&str>)?)?;
-              }
-            }
-            if offline {
-              menu.append(&PredefinedMenuItem::separator(&handle)?)?;
-              menu.append(&MenuItem::with_id(&handle, "offline", "连接异常 · 保留上次计时状态", false, None::<&str>)?)?;
+              let _ = tray.set_title(Some("时光"));
+              let _ = tray.set_tooltip(Some("时光 · 未在计时"));
             }
           } else {
-            menu.append(&MenuItem::with_id(&handle, "offline", "工时服务离线或未配置", false, None::<&str>)?)?;
             let _ = tray.set_title(Some("时光 · 离线"));
+            let _ = tray.set_tooltip(Some("时光 · 服务离线或未配置"));
           }
-          menu.append(&PredefinedMenuItem::separator(&handle)?)?;
-          menu.append(&MenuItem::with_id(&handle, "quit", "退出", true, None::<&str>)?)?;
-          let _ = tray.set_menu(Some(menu));
           tokio::time::sleep(Duration::from_secs(1)).await;
           if handle.webview_windows().is_empty() { break; }
         }

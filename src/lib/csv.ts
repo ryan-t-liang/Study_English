@@ -1,5 +1,5 @@
 export function protectCsvFormula(value: string) {
-  return /^(?:[\t\r]|[\t\r ]*[=+\-@])/.test(value) ? `'${value}` : value;
+  return /^(?:[\t\r\n]|[\t\r\n ]*[=+\-@])/.test(value) ? `'${value}` : value;
 }
 
 export function csvCell(value: string) {

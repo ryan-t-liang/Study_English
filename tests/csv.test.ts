@@ -10,8 +10,9 @@ test("CSV uses BOM, CRLF and escapes commas, quotes and newlines", () => {
 });
 
 test("CSV protects Excel formula injection", () => {
-  for (const value of ["=1+1", "+cmd", "-2+3", "@SUM(A1)", "  =1+1", " \t=cmd", "\tformula"]) {
+  for (const value of ["=1+1", "+cmd", "-2+3", "@SUM(A1)", "  =1+1", " \t=cmd", "\tformula", "\rformula", "\nformula", " \n=cmd"]) {
     assert.ok(csvCell(value).includes("'"), value);
   }
   assert.equal(csvCell("普通文本"), '"普通文本"');
+  assert.equal(csvCell("3600"), '"3600"', "numeric work-duration fields retain their exact value");
 });

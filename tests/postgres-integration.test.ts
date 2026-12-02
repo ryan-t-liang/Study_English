@@ -125,6 +125,16 @@ test("real PostgreSQL enforces timer, overlap, rollback and audit invariants", {
     [userId],
   );
   assert.equal(running.rowCount, 1, "concurrent starts leave one running entry");
+  const runningEntries = await api("/api/entries?state=running&pageSize=50");
+  assert.equal(runningEntries.status, 200);
+  assert.equal(runningEntries.body.totalCount, 1);
+  assert.ok(runningEntries.body.entries.every((entry: { endedAt: string | null }) => entry.endedAt === null));
+  const endedEntries = await api("/api/entries?state=ended&pageSize=50");
+  assert.equal(endedEntries.body.totalCount, 1);
+  assert.ok(endedEntries.body.entries.every((entry: { endedAt: string | null }) => entry.endedAt !== null));
+  const dashboardAfterSwitch = await api("/api/dashboard");
+  const dashboardTasks = dashboardAfterSwitch.body.projects.flatMap((item: { tasks: Array<{ id: string; lastStartedAt: string | null }> }) => item.tasks);
+  assert.ok(dashboardTasks.find((item: { id: string }) => item.id === running.rows[0].task_id)?.lastStartedAt, "dashboard exposes task lastStartedAt for global recent-task ordering");
   const switched = await pool.query(
     `SELECT started_at,ended_at FROM time_tracker.time_entries
       WHERE user_id=$1 ORDER BY started_at,id`,
@@ -226,6 +236,15 @@ test("real PostgreSQL enforces timer, overlap, rollback and audit invariants", {
   assert.equal(crossMidnight.status, 201);
   const beijingDays = await api("/api/reports?fromDate=2025-12-02&toDate=2025-12-03");
   assert.deepEqual(beijingDays.body.daily.map((item: { seconds: number }) => item.seconds), [1800, 3600]);
+  assert.equal(beijingDays.body.projects.reduce((sum: number, item: { seconds: number }) => sum + item.seconds, 0), 5400);
+  assert.equal(beijingDays.body.tasks.reduce((sum: number, item: { seconds: number }) => sum + item.seconds, 0), 5400);
+  const crossMonth = await api("/api/entries", {
+    method: "POST",
+    body: JSON.stringify({ taskId: taskA.body.id, startedAt: "2024-02-29T15:30:00.000Z", endedAt: "2024-02-29T16:30:00.000Z", note: "北京时间跨月" }),
+  });
+  assert.equal(crossMonth.status, 201);
+  const monthBoundary = await api("/api/reports?fromDate=2024-02-29&toDate=2024-03-01");
+  assert.deepEqual(monthBoundary.body.daily.map((item: { seconds: number }) => item.seconds), [1800, 1800]);
 
   await pool.query(
     `INSERT INTO time_tracker.time_entries(task_id,user_id,started_at,ended_at,stop_reason,note)
@@ -240,6 +259,10 @@ test("real PostgreSQL enforces timer, overlap, rollback and audit invariants", {
   assert.equal(pageOne.body.entries.length, 50);
   assert.equal(pageOne.body.totalCount, 205);
   assert.equal(pageOne.body.totalSeconds, 205 * 60);
+  const exportPageOne = await api("/api/entries?from=2024-01-01T00:00:00.000Z&to=2024-02-01T00:00:00.000Z&pageSize=200");
+  const exportPageTwo = await api(`/api/entries?from=2024-01-01T00:00:00.000Z&to=2024-02-01T00:00:00.000Z&pageSize=200&cursor=${encodeURIComponent(exportPageOne.body.nextCursor)}&snapshot=${encodeURIComponent(exportPageOne.body.snapshotAt)}`);
+  assert.equal(exportPageOne.body.entries.length + exportPageTwo.body.entries.length, 205, "all matching records are available across export pages");
+  assert.equal(new Set([...exportPageOne.body.entries, ...exportPageTwo.body.entries].map((entry: { id: string }) => entry.id)).size, 205);
   await pool.query(
     `INSERT INTO time_tracker.time_entries(task_id,user_id,started_at,ended_at,stop_reason,note)
      VALUES($1,$2,'2024-01-31T00:00:00Z','2024-01-31T00:01:00Z','adjustment','快照后新增')`,
@@ -250,6 +273,16 @@ test("real PostgreSQL enforces timer, overlap, rollback and audit invariants", {
   assert.equal(pageTwo.body.totalCount, 205, "snapshot keeps totals stable after a new record");
   const ids = new Set([...pageOne.body.entries, ...pageTwo.body.entries].map((entry: { id: string }) => entry.id));
   assert.equal(ids.size, 100, "keyset pagination has no duplicates");
+  const editedPageEntry = pageOne.body.entries[0];
+  const editedPageResult = await api(`/api/entries/${editedPageEntry.id}`, {
+    method: "PATCH",
+    body: JSON.stringify({ note: "分页修改复测", revision: editedPageEntry.revision }),
+  });
+  assert.equal(editedPageResult.status, 200);
+  assert.equal((await api(`/api/entries/${editedPageEntry.id}`, { method: "DELETE" })).status, 200);
+  const pageAfterDelete = await api("/api/entries?from=2024-01-01T00:00:00.000Z&to=2024-02-01T00:00:00.000Z&pageSize=50");
+  assert.equal(pageAfterDelete.body.totalCount, 205, "fresh pagination reflects one insert and one delete");
+  assert.ok(!pageAfterDelete.body.entries.some((entry: { id: string }) => entry.id === editedPageEntry.id), "deleted record is absent after pagination refresh");
 
   const archiveProject = await api("/api/projects", {
     method: "POST",

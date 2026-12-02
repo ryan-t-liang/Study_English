@@ -92,10 +92,11 @@ export default function App() {
     window.addEventListener("keydown", shortcut);
     return () => window.removeEventListener("keydown", shortcut);
   }, []);
-  const action = async (work: () => Promise<unknown>) => {
+  const action = async (work: () => Promise<unknown>, syncMenu = false) => {
     try {
       setError("");
       await work();
+      if (syncMenu && "__TAURI_INTERNALS__" in window) await api.requestMenuSync().catch(() => undefined);
       await load();
       setRecordsRefresh((value) => value + 1);
     } catch (reason) {
@@ -157,8 +158,8 @@ export default function App() {
                 <Today
                   data={data}
                   searchRef={searchRef}
-                  onStart={(taskId) => action(() => api.start(taskId))}
-                  onStop={() => action(api.stop)}
+                  onStart={(taskId) => action(() => api.start(taskId), true)}
+                  onStop={() => action(api.stop, true)}
                   onNewProject={() => setModal({ type: "project" })}
                   onNewTask={(projectId) =>
                     setModal({ type: "task", projectId })
@@ -250,7 +251,7 @@ export default function App() {
               return modal.entry
                 ? api.updateEntry(modal.entry.id, body)
                 : api.createEntry(body);
-            });
+            }, modal.type === "task" && body.start === true);
             setModal(null);
           }}
         />
@@ -680,6 +681,7 @@ function EntriesView({ projects, refreshKey, onNew, onEdit, onDelete }: {
   const [projectId, setProjectId] = useState("");
   const [taskId, setTaskId] = useState("");
   const [reason, setReason] = useState("");
+  const [state, setState] = useState("");
   const [group, setGroup] = useState<"none" | "date" | "project" | "task">("date");
   const [pageSize, setPageSize] = useState<50 | 100 | 200>(50);
   const [page, setPage] = useState<import("./types").EntryPage | null>(null);
@@ -693,8 +695,9 @@ function EntriesView({ projects, refreshKey, onNew, onEdit, onDelete }: {
     if (projectId) params.set("projectId", projectId);
     if (taskId) params.set("taskId", taskId);
     if (reason) params.set("reason", reason);
+    if (state) params.set("state", state);
     return params;
-  }, [from, to, projectId, taskId, reason, pageSize]);
+  }, [from, to, projectId, taskId, reason, state, pageSize]);
   const loadPage = useCallback(async (cursor: string | null, snapshot?: string) => {
     const params = new URLSearchParams(filters);
     if (cursor) params.set("cursor", cursor);
@@ -733,6 +736,7 @@ function EntriesView({ projects, refreshKey, onNew, onEdit, onDelete }: {
       <select value={projectId} onChange={(event) => { setProjectId(event.target.value); setTaskId(""); }}><option value="">{t("entries.allProjects")}</option>{projects.map((project) => <option key={project.id} value={project.id}>{project.name}</option>)}</select>
       <select value={taskId} onChange={(event) => setTaskId(event.target.value)}><option value="">{t("entries.allTasks")}</option>{availableTasks.map((task) => <option key={task.id} value={task.id}>{task.name}</option>)}</select>
       <select value={reason} onChange={(event) => setReason(event.target.value)}><option value="">{t("entries.allReasons")}</option><option value="manual">{t("entries.manual")}</option><option value="switch">{t("entries.switch")}</option><option value="complete">{t("entries.complete")}</option><option value="adjustment">{t("entries.adjustment")}</option></select>
+      <select value={state} onChange={(event) => setState(event.target.value)}><option value="">{t("entries.allStates")}</option><option value="running">{t("entries.running")}</option><option value="ended">{t("entries.ended")}</option></select>
       <select value={group} onChange={(event) => setGroup(event.target.value as typeof group)}><option value="date">{t("entries.byDate")}</option><option value="project">{t("entries.byProject")}</option><option value="task">{t("entries.byTask")}</option><option value="none">{t("entries.noGroup")}</option></select>
       <select value={pageSize} onChange={(event) => setPageSize(Number(event.target.value) as 50 | 100 | 200)}><option value="50">每页 50 条</option><option value="100">每页 100 条</option><option value="200">每页 200 条</option></select>
     </div>
@@ -845,6 +849,7 @@ function SettingsView({
   const [apiOnline, setApiOnline] = useState<boolean | null>(null);
   const [apiBase, setApiBase] = useState("https://gridworks.cn/time-entry-api");
   const [token, setToken] = useState("");
+  const [resetStatus, setResetStatus] = useState<import("./types").ResetDeviceAuthResult | null>(null);
   const reconnect = async () => { try { setDevice(await api.device()); setApiOnline(true); } catch { setApiOnline(false); } };
   useEffect(() => { if (!("__TAURI_INTERNALS__" in window)) return; Promise.all([import("@tauri-apps/plugin-autostart").then((item) => item.isEnabled()), api.connectionInfo()]).then(async ([enabled, info]) => { setAutostart(enabled); setConnection(info); if (info.apiBase) setApiBase(info.apiBase); if (info.configured) await reconnect(); }).catch(() => setApiOnline(false)); }, []);
   const toggleAutostart = async () => { const plugin = await import("@tauri-apps/plugin-autostart"); if (autostart) await plugin.disable(); else await plugin.enable(); setAutostart(!autostart); };
@@ -869,7 +874,25 @@ function SettingsView({
       </section>
       <section><label>业务时区</label><span>{t("settings.timezoneFixed")}</span></section>
       <section><label>{t("settings.autostart")}</label><button className="plain-button" onClick={toggleAutostart}>{autostart ? t("settings.enabled") : t("settings.disabled")}</button></section>
-      {"__TAURI_INTERNALS__" in window && <section className="connection-settings"><label>{t("settings.connection")}</label><span>{connection?.configured ? `${t("settings.connected")} · ${device?.label ?? "当前 Mac"}` : t("settings.notConnected")}</span><span>{apiOnline === true ? t("settings.apiOnline") : apiOnline === false ? t("settings.apiOffline") : "正在检查 API…"}</span>{connection?.configured ? <div className="connection-actions"><button className="plain-button" onClick={reconnect}>{t("settings.reconnect")}</button><button className="danger-button" onClick={async () => { if (!confirm("重置后当前令牌将立即失效，需要使用新令牌重新配对。确定继续？")) return; await api.resetDeviceAuth(); setConnection({ configured: false }); setDevice(null); setApiOnline(null); }}>{t("settings.reset")}</button></div> : <><input value={apiBase} onChange={(event) => setApiBase(event.target.value)} placeholder={t("settings.api")} /><input type="password" value={token} onChange={(event) => setToken(event.target.value)} placeholder={t("settings.token")} /><button className="plain-button" onClick={async () => { const info = await api.configureConnection(apiBase, token); setConnection(info); setToken(""); await reconnect(); await onSaved(); }}>{t("settings.connect")}</button></>}</section>}
+      {"__TAURI_INTERNALS__" in window && <section className="connection-settings">
+        <label>{t("settings.connection")}</label>
+        <span>{connection?.configured ? `${t("settings.connected")} · ${device?.label ?? "当前 Mac"}` : t("settings.notConnected")}</span>
+        <span>{apiOnline === true ? t("settings.apiOnline") : apiOnline === false ? t("settings.apiOffline") : connection?.configured ? "正在检查 API…" : "等待重新配对"}</span>
+        {resetStatus && <div className="reset-status"><span>本地清除：{resetStatus.localCleared ? "成功" : "失败"}</span><span>服务端撤销：{resetStatus.serverRevoked ? "成功" : "失败"}</span><small>{resetStatus.message}</small></div>}
+        {connection?.configured ? <div className="connection-actions">
+          <button className="plain-button" onClick={reconnect}>{t("settings.reconnect")}</button>
+          <button className="danger-button" onClick={async () => {
+            if (!confirm("将尝试撤销服务端令牌，并清除本地 Keychain 令牌。即使网络异常，本地清除仍会继续。确定重置？")) return;
+            const result = await api.resetDeviceAuth();
+            setResetStatus(result);
+            if (result.localCleared) { setConnection({ configured: false }); setDevice(null); setApiOnline(null); }
+          }}>{t("settings.reset")}</button>
+        </div> : <>
+          <input value={apiBase} onChange={(event) => setApiBase(event.target.value)} placeholder={t("settings.api")} />
+          <input type="password" value={token} onChange={(event) => setToken(event.target.value)} placeholder={t("settings.token")} />
+          <button className="plain-button" onClick={async () => { const info = await api.configureConnection(apiBase, token); setConnection(info); setToken(""); setResetStatus(null); await reconnect(); await onSaved(); }}>{t("settings.connect")}</button>
+        </>}
+      </section>}
       <section>
         <label>{t("settings.shortcuts")}</label>
         <span>{t("settings.shortcutText")}</span>

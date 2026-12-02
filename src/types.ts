@@ -5,6 +5,7 @@ export type Task = {
   status: "open" | "completed" | "archived";
   todaySeconds: number;
   totalSeconds: number;
+  lastStartedAt?: string | null;
 };
 export type Project = {
   id: string;
@@ -55,6 +56,11 @@ export type DeviceInfo = {
   label: string;
   createdAt: string;
   lastUsedAt: string | null;
+};
+export type ResetDeviceAuthResult = {
+  localCleared: boolean;
+  serverRevoked: boolean;
+  message: string;
 };
 export type ReportData = {
   rangeStart: string;

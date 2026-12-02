@@ -161,7 +161,7 @@ async function route(req: IncomingMessage, res: ServerResponse) {
           MAX(e.started_at) AS last_started_at
         FROM time_tracker.tasks t CROSS JOIN bounds b LEFT JOIN time_tracker.time_entries e ON e.task_id=t.id AND e.user_id=$1 WHERE t.owner_id=$1 GROUP BY t.id
       ) SELECT p.id,p.name,p.description,p.color,p.status,
-            COALESCE(json_agg(json_build_object('id',t.id,'name',t.name,'description',t.description,'status',t.status,'todaySeconds',COALESCE(s.today_seconds,0),'totalSeconds',COALESCE(s.total_seconds,0)) ORDER BY COALESCE(s.last_started_at,t.created_at) DESC) FILTER (WHERE t.id IS NOT NULL),'[]') tasks
+            COALESCE(json_agg(json_build_object('id',t.id,'name',t.name,'description',t.description,'status',t.status,'todaySeconds',COALESCE(s.today_seconds,0),'totalSeconds',COALESCE(s.total_seconds,0),'lastStartedAt',s.last_started_at) ORDER BY s.last_started_at DESC NULLS LAST,t.id) FILTER (WHERE t.id IS NOT NULL),'[]') tasks
       FROM time_tracker.projects p LEFT JOIN time_tracker.tasks t ON t.project_id=p.id AND t.owner_id=p.owner_id LEFT JOIN task_stats s ON s.id=t.id
       WHERE p.owner_id=$1 GROUP BY p.id ORDER BY p.status,p.created_at`,
         [uid],
@@ -279,6 +279,7 @@ async function route(req: IncomingMessage, res: ServerResponse) {
     const projectId = url.searchParams.get("projectId");
     const taskId = url.searchParams.get("taskId");
     const reason = url.searchParams.get("reason");
+    const state = url.searchParams.get("state");
     const pageSize = z.coerce.number().refine((value) => [50, 100, 200].includes(value)).parse(url.searchParams.get("pageSize") ?? "50");
     const cursor = decodeCursor(url.searchParams.get("cursor"));
     const requestedSnapshot = url.searchParams.get("snapshot");
@@ -286,34 +287,43 @@ async function route(req: IncomingMessage, res: ServerResponse) {
     if (projectId) id.parse(projectId);
     if (taskId) id.parse(taskId);
     if (reason) z.enum(["manual", "switch", "adjustment", "complete"]).parse(reason);
+    if (state) z.enum(["running", "ended"]).parse(state);
     const snapshot = requestedSnapshot ?? (await pool.query("SELECT clock_timestamp() AS now")).rows[0].now.toISOString();
-    const values = [uid, from, to, projectId, taskId, reason, cursor?.startedAt ?? null, cursor?.id ?? null, snapshot];
-    const totalsValues = [uid, from, to, projectId, taskId, reason, snapshot];
-    const where = `e.user_id=$1 AND e.created_at<=$9::timestamptz
-          AND ($2::timestamptz IS NULL OR COALESCE(e.ended_at,$9::timestamptz)>$2::timestamptz)
+    const values = [uid, from, to, projectId, taskId, reason, state, cursor?.startedAt ?? null, cursor?.id ?? null, snapshot];
+    const totalsValues = [uid, from, to, projectId, taskId, reason, state, snapshot];
+    const where = `e.user_id=$1 AND e.created_at<=$10::timestamptz
+          AND ($2::timestamptz IS NULL OR COALESCE(e.ended_at,$10::timestamptz)>$2::timestamptz)
           AND ($3::timestamptz IS NULL OR e.started_at<$3::timestamptz)
           AND ($4::uuid IS NULL OR p.id=$4::uuid)
           AND ($5::uuid IS NULL OR t.id=$5::uuid)
-          AND ($6::text IS NULL OR e.stop_reason::text=$6)`;
+          AND ($6::text IS NULL OR e.stop_reason::text=$6)
+          AND ($7::text IS NULL OR ($7='running' AND e.ended_at IS NULL) OR ($7='ended' AND e.ended_at IS NOT NULL))`;
+    const totalsWhere = `e.user_id=$1 AND e.created_at<=$8::timestamptz
+          AND ($2::timestamptz IS NULL OR COALESCE(e.ended_at,$8::timestamptz)>$2::timestamptz)
+          AND ($3::timestamptz IS NULL OR e.started_at<$3::timestamptz)
+          AND ($4::uuid IS NULL OR p.id=$4::uuid)
+          AND ($5::uuid IS NULL OR t.id=$5::uuid)
+          AND ($6::text IS NULL OR e.stop_reason::text=$6)
+          AND ($7::text IS NULL OR ($7='running' AND e.ended_at IS NULL) OR ($7='ended' AND e.ended_at IS NOT NULL))`;
     const [result, totals] = await Promise.all([pool.query(
       `SELECT e.id,e.started_at AS "startedAt",e.ended_at AS "endedAt",e.stop_reason AS "stopReason",e.note,e.revision,t.id AS "taskId",t.name AS "taskName",p.id AS "projectId",p.name AS "projectName",p.color
          FROM time_tracker.time_entries e
          JOIN time_tracker.tasks t ON (t.id,t.owner_id)=(e.task_id,e.user_id)
          JOIN time_tracker.projects p ON (p.id,p.owner_id)=(t.project_id,t.owner_id)
         WHERE ${where}
-          AND ($7::timestamptz IS NULL OR (e.started_at,e.id)<($7::timestamptz,$8::uuid))
+          AND ($8::timestamptz IS NULL OR (e.started_at,e.id)<($8::timestamptz,$9::uuid))
         ORDER BY e.started_at DESC,e.id DESC LIMIT ${pageSize + 1}`,
       values,
     ), pool.query(
       `SELECT count(*)::int AS "totalCount",
               COALESCE(SUM(EXTRACT(EPOCH FROM (
-                LEAST(COALESCE(e.ended_at,$7::timestamptz),COALESCE($3::timestamptz,$7::timestamptz))-
+                LEAST(COALESCE(e.ended_at,$8::timestamptz),COALESCE($3::timestamptz,$8::timestamptz))-
                 GREATEST(e.started_at,COALESCE($2::timestamptz,e.started_at))
               ))),0)::int AS "totalSeconds"
          FROM time_tracker.time_entries e
          JOIN time_tracker.tasks t ON (t.id,t.owner_id)=(e.task_id,e.user_id)
          JOIN time_tracker.projects p ON (p.id,p.owner_id)=(t.project_id,t.owner_id)
-        WHERE ${where.replaceAll("$9", "$7")}`,
+        WHERE ${totalsWhere}`,
       totalsValues,
     )]);
     const hasMore = result.rows.length > pageSize;
