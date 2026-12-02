@@ -1,7 +1,15 @@
 import type { Dashboard, Entry } from "../types";
+import { invoke } from "@tauri-apps/api/core";
 const base = import.meta.env.VITE_API_BASE_URL ?? "http://127.0.0.1:4318";
 const user = "00000000-0000-4000-8000-000000000001";
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
+  if ("__TAURI_INTERNALS__" in window) {
+    return invoke<T>("api_request", {
+      method: init?.method ?? "GET",
+      path,
+      body: typeof init?.body === "string" ? JSON.parse(init.body) : null,
+    });
+  }
   const r = await fetch(base + path, {
     ...init,
     headers: {
@@ -17,8 +25,16 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
   return r.json();
 }
 export const api = {
+  connectionInfo: () => invoke<{ configured: boolean; apiBase?: string }>("connection_info"),
+  configureConnection: (apiBase: string, token: string) =>
+    invoke<{ configured: boolean; apiBase?: string }>("configure_connection", { apiBase, token }),
+  clearConnection: () => invoke<void>("clear_connection"),
+  profile: () => request<{ id: string; displayName: string; timezone: string; locale: "zh-CN" | "en-US" }>("/api/profile"),
+  updateProfile: (body: { timezone: string; locale: "zh-CN" | "en-US" }) =>
+    request("/api/profile", { method: "PATCH", body: JSON.stringify(body) }),
   dashboard: () => request<Dashboard>("/api/dashboard"),
-  entries: () => request<{ entries: Entry[] }>("/api/entries"),
+  entries: (query = "") => request<{ entries: Entry[] }>(`/api/entries${query}`),
+  reports: (query: string) => request<import("../types").ReportData>(`/api/reports?${query}`),
   createProject: (body: {
     name: string;
     description?: string;

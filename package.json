@@ -1,15 +1,17 @@
 {
   "name": "desktop-time-tracker",
-  "version": "0.1.0",
+  "version": "0.3.0",
   "private": true,
   "type": "module",
   "scripts": {
     "dev": "vite",
-    "api:dev": "tsx watch server/index.ts",
+    "api:dev": "TIME_TRACKER_AUTH_MODE=development tsx watch server/index.ts",
     "build": "tsc -b && vite build",
     "test": "node --import tsx --test tests/*.test.ts",
+    "test:integration": "node --import tsx --test tests/postgres-integration.test.ts",
     "typecheck": "tsc -b --pretty false",
     "db:migrate": "tsx server/migrate.ts",
+    "auth:create-device": "tsx server/create-device-token.ts",
     "tauri": "tauri",
     "desktop:dev": "tauri dev",
     "desktop:build": "tauri build"

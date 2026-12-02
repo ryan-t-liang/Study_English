@@ -40,4 +40,18 @@ export type Entry = {
   projectId: string;
   projectName: string;
   color: string;
+  revision?: number;
+};
+export type ReportData = {
+  rangeStart: string;
+  rangeEnd: string;
+  timezone: string;
+  totalSeconds: number;
+  workDays: number;
+  maxDaySeconds: number;
+  projectCount: number;
+  taskCount: number;
+  daily: { date: string; seconds: number }[];
+  projects: { id: string; name: string; color: string; seconds: number }[];
+  tasks: { id: string; name: string; project_id: string; project_name: string; seconds: number }[];
 };
