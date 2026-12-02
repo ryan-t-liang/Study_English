@@ -52,7 +52,9 @@ function startWindowDrag(event: ReactMouseEvent<HTMLElement>) {
   ) return;
   if ("__TAURI_INTERNALS__" in window) {
     event.preventDefault();
-    void getCurrentWindow().startDragging();
+    void getCurrentWindow().startDragging().catch((error) => {
+      console.error("Unable to start native window dragging", error);
+    });
   }
 }
 

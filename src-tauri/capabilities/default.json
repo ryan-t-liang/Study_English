@@ -1,1 +1,10 @@
-{"identifier":"default","description":"Main window permissions","windows":["main"],"permissions":["core:default","autostart:default"]}
+{
+  "identifier": "default",
+  "description": "Main window permissions",
+  "windows": ["main"],
+  "permissions": [
+    "core:default",
+    "core:window:allow-start-dragging",
+    "autostart:default"
+  ]
+}
