@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type MouseEvent as ReactMouseEvent } from "react";
 import {
   Archive,
   BarChart3,
@@ -25,6 +25,7 @@ import {
 } from "lucide-react";
 import { api } from "./lib/api";
 import { listen } from "@tauri-apps/api/event";
+import { getCurrentWindow } from "@tauri-apps/api/window";
 import { t } from "./lib/i18n";
 import { createCsv } from "./lib/csv";
 import { beijingDate, beijingDateTimeInput, beijingDayStart, beijingMonthEnd, beijingMonthStart, beijingWeekEnd, beijingWeekStart, formatBeijing, formatBeijingCsv, nextBeijingDayStart, parseBeijingDateTime, shiftBeijingDate } from "./lib/beijing-time";
@@ -43,6 +44,17 @@ const nav = [
   { id: "entries" as const, icon: History },
   { id: "reports" as const, icon: BarChart3 },
 ];
+
+function startWindowDrag(event: ReactMouseEvent<HTMLElement>) {
+  if (
+    event.button !== 0 ||
+    (event.target as HTMLElement).closest("button, input, select, textarea, a")
+  ) return;
+  if ("__TAURI_INTERNALS__" in window) {
+    event.preventDefault();
+    void getCurrentWindow().startDragging();
+  }
+}
 
 export default function App() {
   const [page, setPage] = useState<Page>("today");
@@ -115,11 +127,11 @@ export default function App() {
   const title = settings ? t("common.settings") : t(`nav.${page}` as "nav.today");
   return (
     <div className="desktop-app">
-      <header className="titlebar" data-tauri-drag-region>
-        <div data-tauri-drag-region>
-          <h1 data-tauri-drag-region>{title}</h1>
+      <header className="titlebar" onMouseDown={startWindowDrag}>
+        <div>
+          <h1>{title}</h1>
           {page === "today" && !settings && (
-            <span data-tauri-drag-region>{dateLabel(new Date())}</span>
+            <span>{dateLabel(new Date())}</span>
           )}
         </div>
         <div className="header-tools">
