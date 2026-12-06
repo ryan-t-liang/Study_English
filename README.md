@@ -41,6 +41,7 @@ docker compose -f deploy/docker-compose.yml up -d api
 ```
 
 数据库没有向宿主机公开端口；Migration 通过同一 Compose 私有网络中的一次性工具容器执行。
+`postgres` 与 `api` 均设置为 `restart: unless-stopped`，Docker Desktop 启动后会自动恢复。`scripts/start-local-backend.sh` 可用于手动恢复本机服务；安装时也可以将等价脚本注册为 macOS LaunchAgent。
 
 ## AI 配置
 

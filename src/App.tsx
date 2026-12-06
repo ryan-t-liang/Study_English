@@ -228,7 +228,8 @@ function State({
     return (
       <div className="state error">
         <CircleAlert />
-        {error}
+        <span>{error}</span>
+        <button onClick={() => window.location.reload()}>重新连接</button>
       </div>
     );
   return <>{children}</>;

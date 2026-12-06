@@ -1,6 +1,7 @@
 services:
   postgres:
     image: postgres:17-alpine
+    restart: unless-stopped
     environment:
       POSTGRES_DB: lingua_lab
       POSTGRES_USER: lingua
@@ -14,6 +15,7 @@ services:
       retries: 20
   api:
     build: ..
+    restart: unless-stopped
     environment:
       DATABASE_URL: postgresql://lingua:${POSTGRES_PASSWORD}@postgres:5432/lingua_lab
       PORT: 4320
@@ -27,6 +29,11 @@ services:
       - lingua-data:/data
     ports:
       - "127.0.0.1:4320:4320"
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:4320/health').then(r=>{if(!r.ok)process.exit(1)}).catch(()=>process.exit(1))"]
+      interval: 10s
+      timeout: 3s
+      retries: 10
     depends_on:
       postgres:
         condition: service_healthy

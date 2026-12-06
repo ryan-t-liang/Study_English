@@ -6,6 +6,7 @@
 - React/Vite production build
 - Tauri release build、ad-hoc 签名、`.app` 和 Apple Silicon `.dmg` 生成
 - 实际启动 release 版 `LINGUA LAB.app`，验证学习总览、词汇库、每周导入、考试中心、学习分析和系统设置均可见并从真实 API 读取数据
+- 验证本地 PostgreSQL/API 健康检查、容器持久卷、`restart: unless-stopped` 与 macOS 登录启动恢复；API 停止时页面提供“重新连接”入口
 - 真实 PostgreSQL 17 Migration 0001/0002
 - PostgreSQL 事务、历史 Occurrence、Answer UPSERT 幂等验证
 - Paste/CSV 解析、引号与逗号处理

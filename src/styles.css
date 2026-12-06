@@ -374,6 +374,14 @@ button {
 }
 .state.error {
   color: var(--red);
+  flex-direction: column;
+}
+.state.error button {
+  border: 1px solid #dca9a6;
+  background: #fff;
+  color: var(--red);
+  border-radius: 4px;
+  padding: 8px 14px;
 }
 .spin {
   animation: spin 1s linear infinite;
