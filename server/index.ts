@@ -1,481 +1,830 @@
-import {
-  createServer,
-  type IncomingMessage,
-  type ServerResponse,
-} from "node:http";
-import { URL } from "node:url";
-import { createHash, randomUUID } from "node:crypto";
+import "dotenv/config";
+import { mkdir, writeFile } from "node:fs/promises";
+import { resolve } from "node:path";
+import express, {
+  type NextFunction,
+  type Request,
+  type Response,
+} from "express";
+import cors from "cors";
 import { z } from "zod";
-import { createPool } from "./db.ts";
+import { pool, tx } from "./db.js";
 import {
-  completeTask,
-  createTask,
-  databaseNow,
-  getRunning,
-  startOrSwitch,
-  stopTimer,
-  withUserTransaction,
-  writeAudit,
-} from "./timer-service.ts";
+  aiConfigured,
+  analyzeVocabularyWithAI,
+  evaluateAttemptWithAI,
+  generateExamWithAI,
+} from "./ai-service.js";
+import {
+  parseCsv,
+  parsePaste,
+  parseWorkbook,
+  validateRow,
+  importRowSchema,
+} from "./import-service.js";
+import { objectiveScore, persistGeneratedExam } from "./exam-service.js";
 
-const pool = createPool();
-const port = Number(process.env.TIME_TRACKER_API_PORT ?? 4318);
-const host = process.env.TIME_TRACKER_API_HOST ?? "127.0.0.1";
-const devUser = process.env.TIME_TRACKER_DEV_USER_ID;
-const authMode = process.env.TIME_TRACKER_AUTH_MODE ?? "device";
-const id = z.string().uuid();
-const bodySchema = z.record(z.string(), z.unknown());
-const projectStatus = z.enum(["active", "archived"]);
-const taskStatus = z.enum(["open", "completed", "archived"]);
-const entryCursor = z.object({ startedAt: z.string().datetime(), id: z.string().uuid() });
-function encodeCursor(row: { startedAt: Date | string; id: string }) {
-  return Buffer.from(JSON.stringify({ startedAt: new Date(row.startedAt).toISOString(), id: row.id })).toString("base64url");
-}
-function decodeCursor(value: string | null) {
-  if (!value) return null;
-  try { return entryCursor.parse(JSON.parse(Buffer.from(value, "base64url").toString("utf8"))); }
-  catch { throw Object.assign(new Error("Invalid pagination cursor"), { status: 400 }); }
-}
+const app = express();
+const port = Number(process.env.PORT || 4320);
+const dataDir = resolve(process.env.DATA_DIR || "data");
+await mkdir(dataDir, { recursive: true });
+app.use(cors({ origin: true }));
+app.use(express.json({ limit: "35mb" }));
 
-function send(res: ServerResponse, status: number, data: unknown) {
-  res.writeHead(status, {
-    "content-type": "application/json; charset=utf-8",
-    "access-control-allow-headers": "authorization,content-type,x-time-tracker-user",
-    "access-control-allow-methods": "GET,POST,PATCH,DELETE,OPTIONS",
-  });
-  res.end(JSON.stringify(data));
-}
-async function readBody(req: IncomingMessage) {
-  let raw = "";
-  for await (const chunk of req) {
-    raw += chunk;
-    if (raw.length > 100_000)
-      throw Object.assign(new Error("Body too large"), { status: 400 });
-  }
-  try {
-    return bodySchema.parse(raw ? JSON.parse(raw) : {});
-  } catch (error) {
-    if (error instanceof z.ZodError) throw error;
-    throw Object.assign(new Error("Invalid JSON body"), { status: 400 });
-  }
-}
-async function userId(req: IncomingMessage) {
-  if (authMode === "development") {
-    if (process.env.NODE_ENV === "production")
-      throw Object.assign(new Error("Development identity is disabled in production"), { status: 500 });
-    if (!devUser)
-      throw Object.assign(new Error("Development identity is not configured"), { status: 500 });
-    return id.parse(devUser);
-  }
-  const authorization = req.headers.authorization;
-  if (!authorization?.startsWith("Bearer tt_"))
-    throw Object.assign(new Error("Authentication required"), { status: 401 });
-  const tokenHash = createHash("sha256").update(authorization.slice(7)).digest("hex");
-  const result = await pool.query(
-    `WITH matched AS (
-       SELECT id,user_id,last_used_at FROM time_tracker.device_tokens
-        WHERE token_hash=$1 AND revoked_at IS NULL
-     ), touched AS (
-       UPDATE time_tracker.device_tokens d SET last_used_at=clock_timestamp()
-        FROM matched m WHERE d.id=m.id
-          AND (m.last_used_at IS NULL OR m.last_used_at<clock_timestamp()-interval '5 minutes')
-       RETURNING d.id
-     ) SELECT user_id FROM matched`,
-    [tokenHash],
-  );
-  if (!result.rowCount)
-    throw Object.assign(new Error("Invalid or revoked device credential"), { status: 401 });
-  return result.rows[0].user_id as string;
-}
-async function route(req: IncomingMessage, res: ServerResponse) {
-  if (req.method === "OPTIONS") return send(res, 204, null);
-  const url = new URL(req.url ?? "/", `http://127.0.0.1:${port}`);
-  if (url.pathname === "/health") {
-    await pool.query("SELECT 1");
-    return send(res, 200, { status: "ok", authMode });
-  }
-  const uid = await userId(req);
+type ApiError = Error & { status?: number; code?: string };
+const asyncRoute =
+  (handler: (req: Request, res: Response) => Promise<unknown>) =>
+  (req: Request, res: Response, next: NextFunction) =>
+    void handler(req, res).catch(next);
 
-  if (url.pathname === "/api/device" && req.method === "GET") {
-    const tokenHash = createHash("sha256").update((req.headers.authorization ?? "").slice(7)).digest("hex");
-    const result = await pool.query(
-      `SELECT id,label,created_at AS "createdAt",last_used_at AS "lastUsedAt"
-         FROM time_tracker.device_tokens
-        WHERE user_id=$1 AND token_hash=$2 AND revoked_at IS NULL`,
-      [uid, tokenHash],
-    );
-    if (!result.rowCount) throw Object.assign(new Error("Device not found"), { status: 404 });
-    return send(res, 200, result.rows[0]);
-  }
-  if (url.pathname === "/api/device" && req.method === "DELETE") {
-    const tokenHash = createHash("sha256").update((req.headers.authorization ?? "").slice(7)).digest("hex");
-    await withUserTransaction(pool, uid, async (client) => {
-      const before = await client.query(
-        `SELECT id,label,created_at,last_used_at FROM time_tracker.device_tokens
-          WHERE user_id=$1 AND token_hash=$2 AND revoked_at IS NULL FOR UPDATE`,
-        [uid, tokenHash],
-      );
-      if (!before.rowCount) throw Object.assign(new Error("Device not found"), { status: 404 });
-      const revokedAt = await databaseNow(client);
-      await client.query(`UPDATE time_tracker.device_tokens SET revoked_at=$3 WHERE user_id=$1 AND token_hash=$2`, [uid, tokenHash, revokedAt]);
-      await writeAudit(client, uid, "device.revoke", "device_token", before.rows[0].id, before.rows[0], { revokedAt });
-    });
-    return send(res, 200, { revoked: true });
-  }
-
-  if (url.pathname === "/api/profile" && req.method === "GET") {
-    const result = await pool.query(
-      `SELECT id,display_name AS "displayName",timezone,locale
-         FROM time_tracker.users WHERE id=$1`,
-      [uid],
-    );
-    if (!result.rowCount) throw Object.assign(new Error("User not found"), { status: 404 });
-    return send(res, 200, result.rows[0]);
-  }
-  if (url.pathname === "/api/profile" && req.method === "PATCH") {
-    const body = await readBody(req);
-    const timezone = z.literal("Asia/Shanghai").parse(body.timezone);
-    const locale = z.literal("zh-CN").parse(body.locale);
-    const profile = await withUserTransaction(pool, uid, async (client) => {
-      const before = await client.query(`SELECT * FROM time_tracker.users WHERE id=$1 FOR UPDATE`, [uid]);
-      const changedAt = await databaseNow(client);
-      const result = await client.query(
-        `UPDATE time_tracker.users SET timezone=$2,locale=$3,updated_at=$4 WHERE id=$1 RETURNING id,display_name AS "displayName",timezone,locale`,
-        [uid, timezone, locale, changedAt],
-      );
-      await writeAudit(client, uid, "profile.update", "user", uid, before.rows[0], result.rows[0]);
-      return result.rows[0];
-    });
-    return send(res, 200, profile);
-  }
-
-  if (url.pathname === "/api/dashboard" && req.method === "GET") {
-    const [projects, running, today, clock] = await Promise.all([
-      pool.query(
-        `WITH bounds AS (
-        SELECT date_trunc('day',clock_timestamp() AT TIME ZONE 'Asia/Shanghai') AT TIME ZONE 'Asia/Shanghai' AS day_start,
-        (date_trunc('day',clock_timestamp() AT TIME ZONE 'Asia/Shanghai')+interval '1 day') AT TIME ZONE 'Asia/Shanghai' AS day_end FROM time_tracker.users WHERE id=$1
-      ), task_stats AS (
-        SELECT t.id, COALESCE(SUM(EXTRACT(EPOCH FROM (LEAST(COALESCE(e.ended_at,clock_timestamp()),b.day_end)-GREATEST(e.started_at,b.day_start)))) FILTER (WHERE e.started_at<b.day_end AND COALESCE(e.ended_at,clock_timestamp())>b.day_start),0)::int AS today_seconds,
-          COALESCE(SUM(EXTRACT(EPOCH FROM (COALESCE(e.ended_at,clock_timestamp())-e.started_at))),0)::int AS total_seconds,
-          MAX(e.started_at) AS last_started_at
-        FROM time_tracker.tasks t CROSS JOIN bounds b LEFT JOIN time_tracker.time_entries e ON e.task_id=t.id AND e.user_id=$1 WHERE t.owner_id=$1 GROUP BY t.id
-      ) SELECT p.id,p.name,p.description,p.color,p.status,
-            COALESCE(json_agg(json_build_object('id',t.id,'name',t.name,'description',t.description,'status',t.status,'todaySeconds',COALESCE(s.today_seconds,0),'totalSeconds',COALESCE(s.total_seconds,0),'lastStartedAt',s.last_started_at) ORDER BY s.last_started_at DESC NULLS LAST,t.id) FILTER (WHERE t.id IS NOT NULL),'[]') tasks
-      FROM time_tracker.projects p LEFT JOIN time_tracker.tasks t ON t.project_id=p.id AND t.owner_id=p.owner_id LEFT JOIN task_stats s ON s.id=t.id
-      WHERE p.owner_id=$1 GROUP BY p.id ORDER BY p.status,p.created_at`,
-        [uid],
-      ),
-      getRunning(pool, uid),
-      pool.query(
-        `WITH bounds AS (SELECT date_trunc('day',clock_timestamp() AT TIME ZONE 'Asia/Shanghai') AT TIME ZONE 'Asia/Shanghai' AS day_start,(date_trunc('day',clock_timestamp() AT TIME ZONE 'Asia/Shanghai')+interval '1 day') AT TIME ZONE 'Asia/Shanghai' AS day_end FROM time_tracker.users WHERE id=$1)
-      SELECT COALESCE(SUM(EXTRACT(EPOCH FROM (LEAST(COALESCE(e.ended_at,clock_timestamp()),b.day_end)-GREATEST(e.started_at,b.day_start)))),0)::int AS seconds
-      FROM time_tracker.time_entries e CROSS JOIN bounds b WHERE e.user_id=$1 AND e.started_at<b.day_end AND COALESCE(e.ended_at,clock_timestamp())>b.day_start`,
-        [uid],
-      ),
-      pool.query("SELECT clock_timestamp() AS now"),
-    ]);
-    return send(res, 200, {
-      projects: projects.rows,
-      running,
-      todaySeconds: today.rows[0].seconds,
-      asOf: clock.rows[0].now,
-    });
-  }
-
-  if (url.pathname === "/api/projects" && req.method === "POST") {
-    const body = await readBody(req);
-    const project = await withUserTransaction(pool, uid, async (client) => {
-      const result = await client.query(
-        `INSERT INTO time_tracker.projects(owner_id,name,description,color)
-         VALUES($1,$2,$3,$4) RETURNING *`,
-        [uid,z.string().trim().min(1).max(120).parse(body.name),body.description ?? null,z.string().regex(/^#[0-9a-f]{6}$/i).parse(body.color ?? "#5e5ce6")],
-      );
-      await writeAudit(client, uid, "project.create", "project", result.rows[0].id, null, result.rows[0]);
-      return result.rows[0];
-    });
-    return send(res, 201, project);
-  }
-  const projectMatch = url.pathname.match(/^\/api\/projects\/([0-9a-f-]+)$/i);
-  if (projectMatch && req.method === "PATCH") {
-    const projectId = id.parse(projectMatch[1]);
-    const body = await readBody(req);
-    const project = await withUserTransaction(pool, uid, async (client) => {
-      const before = await client.query(`SELECT * FROM time_tracker.projects WHERE id=$1 AND owner_id=$2 FOR UPDATE`, [projectId, uid]);
-      if (!before.rowCount) throw Object.assign(new Error("Project not found"), { status: 404 });
-      const status = body.status === undefined ? before.rows[0].status : projectStatus.parse(body.status);
-      if (status === "archived") {
-        const running = await client.query(
-          `SELECT 1 FROM time_tracker.time_entries e
-            JOIN time_tracker.tasks t ON (t.id,t.owner_id)=(e.task_id,e.user_id)
-           WHERE e.user_id=$1 AND e.ended_at IS NULL AND t.project_id=$2 LIMIT 1 FOR UPDATE OF e`,
-          [uid, projectId],
-        );
-        if (running.rowCount) throw Object.assign(new Error("Stop the running task before archiving this project"), { status: 409 });
-      }
-      const changedAt = await databaseNow(client);
-      const result = await client.query(
-        `UPDATE time_tracker.projects SET name=$3,description=$4,color=$5,status=$6,updated_at=$7
-          WHERE id=$1 AND owner_id=$2 RETURNING *`,
-        [projectId,uid,z.string().trim().min(1).max(120).parse(body.name ?? before.rows[0].name),body.description === undefined ? before.rows[0].description : body.description,z.string().regex(/^#[0-9a-f]{6}$/i).parse(body.color ?? before.rows[0].color),status,changedAt],
-      );
-      await writeAudit(client, uid, status === "archived" ? "project.archive" : status === "active" && before.rows[0].status === "archived" ? "project.restore" : "project.update", "project", projectId, before.rows[0], result.rows[0]);
-      return result.rows[0];
-    });
-    return send(res, 200, project);
-  }
-
-  if (url.pathname === "/api/tasks" && req.method === "POST") {
-    const body = await readBody(req);
-    const result = await createTask(pool, uid, {
-      projectId: id.parse(body.projectId),
-      name: z.string().trim().min(1).max(160).parse(body.name),
-      description: body.description as string | undefined,
-      start: Boolean(body.start),
-    });
-    return send(res, 201, result.task);
-  }
-  const taskMatch = url.pathname.match(/^\/api\/tasks\/([0-9a-f-]+)$/i);
-  if (taskMatch && req.method === "PATCH") {
-    const taskId = id.parse(taskMatch[1]);
-    const body = await readBody(req);
-    if (body.status === "completed") return send(res, 200, await completeTask(pool, uid, taskId));
-    const task = await withUserTransaction(pool, uid, async (client) => {
-      const before = await client.query(`SELECT * FROM time_tracker.tasks WHERE id=$1 AND owner_id=$2 FOR UPDATE`, [taskId, uid]);
-      if (!before.rowCount) throw Object.assign(new Error("Task not found"), { status: 404 });
-      const status = body.status === undefined ? before.rows[0].status : taskStatus.parse(body.status);
-      if (status === "archived") {
-        const running = await client.query(`SELECT 1 FROM time_tracker.time_entries WHERE user_id=$1 AND task_id=$2 AND ended_at IS NULL FOR UPDATE`, [uid, taskId]);
-        if (running.rowCount) throw Object.assign(new Error("Stop the running task before archiving it"), { status: 409 });
-      }
-      const changedAt = await databaseNow(client);
-      const result = await client.query(
-        `UPDATE time_tracker.tasks
-            SET name=$3,description=$4,status=$5::time_tracker.task_status,
-                completed_at=CASE WHEN $5::time_tracker.task_status='completed'::time_tracker.task_status THEN COALESCE(completed_at,$6) ELSE NULL END,
-                updated_at=$6
-          WHERE id=$1 AND owner_id=$2 RETURNING *`,
-        [taskId,uid,z.string().trim().min(1).max(160).parse(body.name ?? before.rows[0].name),body.description === undefined ? before.rows[0].description : body.description,status,changedAt],
-      );
-      const action = status === "archived" ? "task.archive" : before.rows[0].status === "completed" && status === "open" ? "task.reopen" : "task.update";
-      await writeAudit(client, uid, action, "task", taskId, before.rows[0], result.rows[0]);
-      return result.rows[0];
-    });
-    return send(res, 200, task);
-  }
-  const startMatch = url.pathname.match(/^\/api\/tasks\/([0-9a-f-]+)\/start$/i);
-  if (startMatch && req.method === "POST")
-    return send(
-      res,
-      200,
-      await startOrSwitch(pool, uid, id.parse(startMatch[1])),
-    );
-  if (url.pathname === "/api/timer/stop" && req.method === "POST")
-    return send(res, 200, { entry: await stopTimer(pool, uid) });
-
-  if (url.pathname === "/api/entries" && req.method === "GET") {
-    const from = url.searchParams.get("from"),
-      to = url.searchParams.get("to");
-    const projectId = url.searchParams.get("projectId");
-    const taskId = url.searchParams.get("taskId");
-    const reason = url.searchParams.get("reason");
-    const state = url.searchParams.get("state");
-    const pageSize = z.coerce.number().refine((value) => [50, 100, 200].includes(value)).parse(url.searchParams.get("pageSize") ?? "50");
-    const cursor = decodeCursor(url.searchParams.get("cursor"));
-    const requestedSnapshot = url.searchParams.get("snapshot");
-    if (requestedSnapshot) z.string().datetime().parse(requestedSnapshot);
-    if (projectId) id.parse(projectId);
-    if (taskId) id.parse(taskId);
-    if (reason) z.enum(["manual", "switch", "adjustment", "complete"]).parse(reason);
-    if (state) z.enum(["running", "ended"]).parse(state);
-    const snapshot = requestedSnapshot ?? (await pool.query("SELECT clock_timestamp() AS now")).rows[0].now.toISOString();
-    const values = [uid, from, to, projectId, taskId, reason, state, cursor?.startedAt ?? null, cursor?.id ?? null, snapshot];
-    const totalsValues = [uid, from, to, projectId, taskId, reason, state, snapshot];
-    const where = `e.user_id=$1 AND e.created_at<=$10::timestamptz
-          AND ($2::timestamptz IS NULL OR COALESCE(e.ended_at,$10::timestamptz)>$2::timestamptz)
-          AND ($3::timestamptz IS NULL OR e.started_at<$3::timestamptz)
-          AND ($4::uuid IS NULL OR p.id=$4::uuid)
-          AND ($5::uuid IS NULL OR t.id=$5::uuid)
-          AND ($6::text IS NULL OR e.stop_reason::text=$6)
-          AND ($7::text IS NULL OR ($7='running' AND e.ended_at IS NULL) OR ($7='ended' AND e.ended_at IS NOT NULL))`;
-    const totalsWhere = `e.user_id=$1 AND e.created_at<=$8::timestamptz
-          AND ($2::timestamptz IS NULL OR COALESCE(e.ended_at,$8::timestamptz)>$2::timestamptz)
-          AND ($3::timestamptz IS NULL OR e.started_at<$3::timestamptz)
-          AND ($4::uuid IS NULL OR p.id=$4::uuid)
-          AND ($5::uuid IS NULL OR t.id=$5::uuid)
-          AND ($6::text IS NULL OR e.stop_reason::text=$6)
-          AND ($7::text IS NULL OR ($7='running' AND e.ended_at IS NULL) OR ($7='ended' AND e.ended_at IS NOT NULL))`;
-    const [result, totals] = await Promise.all([pool.query(
-      `SELECT e.id,e.started_at AS "startedAt",e.ended_at AS "endedAt",e.stop_reason AS "stopReason",e.note,e.revision,t.id AS "taskId",t.name AS "taskName",p.id AS "projectId",p.name AS "projectName",p.color
-         FROM time_tracker.time_entries e
-         JOIN time_tracker.tasks t ON (t.id,t.owner_id)=(e.task_id,e.user_id)
-         JOIN time_tracker.projects p ON (p.id,p.owner_id)=(t.project_id,t.owner_id)
-        WHERE ${where}
-          AND ($8::timestamptz IS NULL OR (e.started_at,e.id)<($8::timestamptz,$9::uuid))
-        ORDER BY e.started_at DESC,e.id DESC LIMIT ${pageSize + 1}`,
-      values,
-    ), pool.query(
-      `SELECT count(*)::int AS "totalCount",
-              COALESCE(SUM(EXTRACT(EPOCH FROM (
-                LEAST(COALESCE(e.ended_at,$8::timestamptz),COALESCE($3::timestamptz,$8::timestamptz))-
-                GREATEST(e.started_at,COALESCE($2::timestamptz,e.started_at))
-              ))),0)::int AS "totalSeconds"
-         FROM time_tracker.time_entries e
-         JOIN time_tracker.tasks t ON (t.id,t.owner_id)=(e.task_id,e.user_id)
-         JOIN time_tracker.projects p ON (p.id,p.owner_id)=(t.project_id,t.owner_id)
-        WHERE ${totalsWhere}`,
-      totalsValues,
-    )]);
-    const hasMore = result.rows.length > pageSize;
-    const entries = result.rows.slice(0, pageSize);
-    return send(res, 200, {
-      entries,
-      pageSize,
-      totalCount: totals.rows[0].totalCount,
-      totalSeconds: totals.rows[0].totalSeconds,
-      snapshotAt: snapshot,
-      nextCursor: hasMore ? encodeCursor(entries[entries.length - 1]) : null,
-    });
-  }
-
-  if (url.pathname === "/api/reports" && req.method === "GET") {
-    const date = z.string().regex(/^\d{4}-\d{2}-\d{2}$/);
-    const fromDate = date.parse(url.searchParams.get("fromDate"));
-    const toDate = date.parse(url.searchParams.get("toDate"));
-    if (fromDate > toDate) throw Object.assign(new Error("Invalid report range"), { status: 400 });
-    const projectId = url.searchParams.get("projectId");
-    if (projectId) id.parse(projectId);
-    const result = await pool.query(
-      `WITH bounds AS (
-         SELECT ($2::date)::timestamp without time zone AT TIME ZONE 'Asia/Shanghai' AS range_start,
-                (($3::date + 1)::timestamp without time zone) AT TIME ZONE 'Asia/Shanghai' AS range_end,
-                'Asia/Shanghai'::text AS timezone
-       ), scoped AS (
-         SELECT e.*,t.name AS task_name,p.id AS project_id,p.name AS project_name,p.color,
-                GREATEST(e.started_at,b.range_start) AS clipped_start,
-                LEAST(COALESCE(e.ended_at,clock_timestamp()),b.range_end) AS clipped_end
-           FROM time_tracker.time_entries e
-           JOIN time_tracker.tasks t ON (t.id,t.owner_id)=(e.task_id,e.user_id)
-           JOIN time_tracker.projects p ON (p.id,p.owner_id)=(t.project_id,t.owner_id)
-           CROSS JOIN bounds b
-          WHERE e.user_id=$1 AND e.started_at<b.range_end
-            AND COALESCE(e.ended_at,clock_timestamp())>b.range_start
-            AND ($4::uuid IS NULL OR p.id=$4::uuid)
-       ), days AS (
-         SELECT day::date,
-                (day::date)::timestamp without time zone AT TIME ZONE b.timezone AS day_start,
-                ((day::date+1)::timestamp without time zone) AT TIME ZONE b.timezone AS day_end
-           FROM bounds b,generate_series($2::date,$3::date,'1 day'::interval) day
-       ), daily AS (
-         SELECT d.day,
-                COALESCE(SUM(EXTRACT(EPOCH FROM (LEAST(s.clipped_end,d.day_end)-GREATEST(s.clipped_start,d.day_start)))) FILTER (WHERE s.clipped_start<d.day_end AND s.clipped_end>d.day_start),0)::int AS seconds
-           FROM days d LEFT JOIN scoped s ON s.clipped_start<d.day_end AND s.clipped_end>d.day_start
-          GROUP BY d.day ORDER BY d.day
-       ), projects AS (
-         SELECT project_id AS id,project_name AS name,color,
-                SUM(EXTRACT(EPOCH FROM (clipped_end-clipped_start)))::int AS seconds
-           FROM scoped GROUP BY project_id,project_name,color
-       ), tasks AS (
-         SELECT task_id AS id,task_name AS name,project_id,project_name,
-                SUM(EXTRACT(EPOCH FROM (clipped_end-clipped_start)))::int AS seconds
-           FROM scoped GROUP BY task_id,task_name,project_id,project_name
-       )
-       SELECT b.range_start AS "rangeStart",b.range_end AS "rangeEnd",b.timezone,
-              COALESCE((SELECT SUM(seconds) FROM daily),0)::int AS "totalSeconds",
-              (SELECT count(*)::int FROM daily WHERE seconds>0) AS "workDays",
-              COALESCE((SELECT MAX(seconds) FROM daily),0)::int AS "maxDaySeconds",
-              (SELECT count(*)::int FROM projects) AS "projectCount",
-              (SELECT count(*)::int FROM tasks) AS "taskCount",
-              (SELECT COALESCE(json_agg(json_build_object('date',day,'seconds',seconds) ORDER BY day),'[]') FROM daily) AS daily,
-              (SELECT COALESCE(json_agg(projects ORDER BY seconds DESC),'[]') FROM projects) AS projects,
-              (SELECT COALESCE(json_agg(tasks ORDER BY seconds DESC),'[]') FROM tasks) AS tasks
-         FROM bounds b`,
-      [uid, fromDate, toDate, projectId],
-    );
-    return send(res, 200, result.rows[0]);
-  }
-  if (url.pathname === "/api/entries" && req.method === "POST") {
-    const body = await readBody(req);
-    const startedAt = new Date(z.string().datetime().parse(body.startedAt));
-    const endedAt = new Date(z.string().datetime().parse(body.endedAt));
-    if (endedAt <= startedAt) throw Object.assign(new Error("End time must be after start time"), { status: 400 });
-    const entry = await withUserTransaction(pool, uid, async (client) => {
-      const result = await client.query(
-        `INSERT INTO time_tracker.time_entries(task_id,user_id,started_at,ended_at,stop_reason,note)
-         SELECT id,$1,$3,$4,'adjustment',$5 FROM time_tracker.tasks
-          WHERE id=$2 AND owner_id=$1 RETURNING *`,
-        [uid, id.parse(body.taskId), startedAt, endedAt, body.note ?? null],
-      );
-      if (!result.rowCount) throw Object.assign(new Error("Task not found"), { status: 404 });
-      await writeAudit(client, uid, "time_entry.create", "time_entry", result.rows[0].id, null, result.rows[0]);
-      return result.rows[0];
-    });
-    return send(res, 201, entry);
-  }
-  const entryMatch = url.pathname.match(/^\/api\/entries\/([0-9a-f-]+)$/i);
-  if (entryMatch && req.method === "PATCH") {
-    const entryId = id.parse(entryMatch[1]);
-    const body = await readBody(req);
-    const entry = await withUserTransaction(pool, uid, async (client) => {
-      const before = await client.query(`SELECT * FROM time_tracker.time_entries WHERE id=$1 AND user_id=$2 FOR UPDATE`, [entryId, uid]);
-      if (!before.rowCount) throw Object.assign(new Error("Time entry not found"), { status: 404 });
-      if (!before.rows[0].ended_at) throw Object.assign(new Error("Stop the timer before editing this entry"), { status: 409 });
-      if (body.revision !== undefined && Number(body.revision) !== Number(before.rows[0].revision)) throw Object.assign(new Error("Time entry was changed by another request"), { status: 409 });
-      const startedAt = body.startedAt ? new Date(z.string().datetime().parse(body.startedAt)) : before.rows[0].started_at;
-      const endedAt = body.endedAt ? new Date(z.string().datetime().parse(body.endedAt)) : before.rows[0].ended_at;
-      if (endedAt <= startedAt) throw Object.assign(new Error("End time must be after start time"), { status: 400 });
-      const changedAt = await databaseNow(client);
-      const result = await client.query(
-        `UPDATE time_tracker.time_entries
-            SET started_at=$3,ended_at=$4,stop_reason='adjustment',note=$5,updated_at=$6,revision=revision+1
-          WHERE id=$1 AND user_id=$2 RETURNING *`,
-        [entryId,uid,startedAt,endedAt,body.note === undefined ? before.rows[0].note : body.note,changedAt],
-      );
-      await writeAudit(client, uid, "time_entry.update", "time_entry", entryId, before.rows[0], result.rows[0]);
-      return result.rows[0];
-    });
-    return send(res, 200, entry);
-  }
-  if (entryMatch && req.method === "DELETE") {
-    const entryId = id.parse(entryMatch[1]);
-    await withUserTransaction(pool, uid, async (client) => {
-      const before = await client.query(`SELECT * FROM time_tracker.time_entries WHERE id=$1 AND user_id=$2 FOR UPDATE`, [entryId, uid]);
-      if (!before.rowCount) throw Object.assign(new Error("Time entry not found"), { status: 404 });
-      if (!before.rows[0].ended_at) throw Object.assign(new Error("Stop the timer before deleting this entry"), { status: 409 });
-      await client.query(`DELETE FROM time_tracker.time_entries WHERE id=$1 AND user_id=$2`, [entryId, uid]);
-      await writeAudit(client, uid, "time_entry.delete", "time_entry", entryId, before.rows[0], null);
-    });
-    return send(res, 200, { deleted: true });
-  }
-  throw Object.assign(new Error("Not found"), { status: 404 });
-}
-
-const server = createServer((req, res) => {
-  const origin = req.headers.origin;
-  if (
-    origin &&
-    new Set([
-      "http://127.0.0.1:1420",
-      "tauri://localhost",
-      "http://tauri.localhost",
-    ]).has(origin)
-  ) {
-    res.setHeader("access-control-allow-origin", origin);
-    res.setHeader("vary", "Origin");
-  }
-  return route(req, res).catch((error) => {
-    const requestId = randomUUID();
-    const overlap = error?.code === "23P01";
-    const status = overlap ? 409 : Number(error?.status) || (error instanceof z.ZodError ? 400 : 500);
-    const code = status === 400 ? "INVALID_REQUEST" : status === 401 ? "AUTHENTICATION_FAILED" : status === 403 ? "OPERATION_FORBIDDEN" : status === 404 ? "NOT_FOUND" : status === 409 ? "CONFLICT" : "INTERNAL_ERROR";
-    const detail = error instanceof Error ? error.message : "Unknown error";
-    const knownConflict = detail.includes("overlap") ? "工时与已有记录重叠" : detail.includes("Stop the running task") ? "请先停止正在计时的任务" : detail.includes("changed by another") ? "记录已被其他操作修改，请刷新后重试" : detail.includes("Only open tasks") ? "只能启动活动项目中的未完成任务" : null;
-    const message = knownConflict ?? (status === 400 ? "请求参数不正确" : status === 401 ? "设备认证失败，请重新配对" : status === 403 ? "当前操作不允许" : status === 404 ? "请求的数据不存在" : status === 409 ? "操作冲突，请刷新后重试" : "服务暂时不可用，请稍后重试");
-    console.error(JSON.stringify({ requestId,method:req.method,path:req.url,status,code,detail }));
-    send(res, status, { error: { code, message }, requestId });
-  });
+app.use((req, res, next) => {
+  if (req.path === "/health") return next();
+  const configured = process.env.LINGUA_PERSONAL_TOKEN;
+  if (configured && req.header("x-lingua-token") !== configured)
+    return res
+      .status(401)
+      .json({ error: { code: "UNAUTHORIZED", message: "个人访问令牌无效" } });
+  next();
 });
-server.listen(port, host, () =>
-  console.log(`Time Tracker API listening on ${host}:${port}`),
+
+app.get(
+  "/health",
+  asyncRoute(async (_req, res) => {
+    await pool.query("SELECT 1");
+    res.json({
+      status: "ok",
+      aiConfigured: aiConfigured(),
+      time: new Date().toISOString(),
+    });
+  }),
 );
-process.on("SIGTERM", () => server.close(() => pool.end()));
+
+app.get(
+  "/api/dashboard",
+  asyncRoute(async (_req, res) => {
+    const [totals, latest, skills, batches] = await Promise.all([
+      pool.query(`SELECT (SELECT count(*) FROM lingua_lab.vocabulary)::int vocabulary_count,
+      (SELECT count(*) FROM lingua_lab.exams)::int exam_count,
+      (SELECT count(*) FROM lingua_lab.vocabulary WHERE mastery_status='Weak')::int weak_count,
+      (SELECT count(*) FROM lingua_lab.vocabulary_occurrences o JOIN lingua_lab.vocabulary_batches b ON b.id=o.batch_id WHERE b.week_start=date_trunc('week',now() AT TIME ZONE 'Asia/Shanghai')::date)::int week_words`),
+      pool.query(`SELECT e.id,e.title,e.status,e.coverage_total,e.coverage_verified,a.score,a.max_score,a.status attempt_status,a.id attempt_id
+      FROM lingua_lab.exams e LEFT JOIN LATERAL (SELECT * FROM lingua_lab.exam_attempts WHERE exam_id=e.id ORDER BY started_at DESC LIMIT 1) a ON true ORDER BY e.created_at DESC LIMIT 1`),
+      pool.query(`SELECT s.section_type,coalesce(round(100*sum(a.score)/nullif(sum(q.points),0)),0)::int score
+      FROM lingua_lab.answer_records a JOIN lingua_lab.questions q ON q.id=a.question_id JOIN lingua_lab.exam_sections s ON s.id=q.section_id
+      WHERE a.score IS NOT NULL GROUP BY s.section_type`),
+      pool.query(
+        `SELECT b.id,b.label,b.week_start,b.item_count,count(e.id)::int exam_count FROM lingua_lab.vocabulary_batches b LEFT JOIN lingua_lab.exams e ON e.batch_id=b.id GROUP BY b.id ORDER BY b.week_start DESC LIMIT 8`,
+      ),
+    ]);
+    res.json({
+      ...totals.rows[0],
+      latestExam: latest.rows[0] || null,
+      skills: skills.rows,
+      batches: batches.rows,
+    });
+  }),
+);
+
+app.post(
+  "/api/import/preview",
+  asyncRoute(async (req, res) => {
+    const body = z
+      .object({
+        type: z.enum(["xlsx", "csv", "paste"]),
+        content: z.string().min(1),
+        name: z.string().optional(),
+      })
+      .parse(req.body);
+    const rows =
+      body.type === "xlsx"
+        ? parseWorkbook(Buffer.from(body.content, "base64"))
+        : body.type === "csv"
+          ? parseCsv(body.content)
+          : parsePaste(body.content);
+    const validated = rows.map(validateRow);
+    res.json({
+      rows: validated,
+      total: validated.length,
+      warnings: validated.filter((row) => row.validationStatus === "warning")
+        .length,
+      boldCount: validated.filter((row) => row.wasBold).length,
+    });
+  }),
+);
+
+app.post(
+  "/api/import/confirm",
+  asyncRoute(async (req, res) => {
+    const body = z
+      .object({
+        label: z.string().min(1).max(100),
+        weekStart: z.string().date(),
+        sourceType: z.enum(["xlsx", "csv", "paste"]),
+        sourceName: z.string().optional(),
+        rows: z
+          .array(
+            importRowSchema.extend({
+              suggestedWord: z.string().nullable().optional(),
+              validationStatus: z.string().optional(),
+              validationReason: z.string().nullable().optional(),
+            }),
+          )
+          .min(1)
+          .max(5000),
+      })
+      .parse(req.body);
+    const batch = await tx(async (client) => {
+      const created = await client.query(
+        `INSERT INTO lingua_lab.vocabulary_batches(label,source_type,source_name,week_start,item_count) VALUES($1,$2,$3,$4,$5) RETURNING *`,
+        [
+          body.label,
+          body.sourceType,
+          body.sourceName || null,
+          body.weekStart,
+          body.rows.length,
+        ],
+      );
+      for (const raw of body.rows) {
+        const checked = validateRow(raw);
+        const standardWord = raw.word.trim();
+        const normalized = standardWord.toLowerCase();
+        const vocabulary = await client.query(
+          `INSERT INTO lingua_lab.vocabulary(canonical_word,normalized_word,core_meaning)
+        VALUES($1,$2,$3) ON CONFLICT(normalized_word) DO UPDATE SET occurrence_count=lingua_lab.vocabulary.occurrence_count+1,updated_at=clock_timestamp(),core_meaning=CASE WHEN lingua_lab.vocabulary.core_meaning='' THEN excluded.core_meaning ELSE lingua_lab.vocabulary.core_meaning END RETURNING id`,
+          [standardWord, normalized, raw.meaning],
+        );
+        await client.query(
+          `INSERT INTO lingua_lab.vocabulary_occurrences(batch_id,vocabulary_id,sequence_no,original_word,original_meaning,was_bold,suggested_word,validation_status,validation_reason)
+        VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9)`,
+          [
+            created.rows[0].id,
+            vocabulary.rows[0].id,
+            raw.sequence || null,
+            raw.word,
+            raw.meaning,
+            raw.wasBold,
+            checked.suggestedWord,
+            checked.validationStatus,
+            checked.validationReason,
+          ],
+        );
+      }
+      await client.query(
+        "INSERT INTO lingua_lab.learning_events(event_type,batch_id,metadata) VALUES('vocabulary_imported',$1,$2)",
+        [
+          created.rows[0].id,
+          { count: body.rows.length, sourceType: body.sourceType },
+        ],
+      );
+      return created.rows[0];
+    });
+    res.status(201).json(batch);
+  }),
+);
+
+app.get(
+  "/api/batches",
+  asyncRoute(async (_req, res) => {
+    const result = await pool.query(
+      `SELECT b.*,count(o.id)::int occurrences,count(*) FILTER(WHERE o.validation_status='warning')::int warnings FROM lingua_lab.vocabulary_batches b LEFT JOIN lingua_lab.vocabulary_occurrences o ON o.batch_id=b.id GROUP BY b.id ORDER BY b.week_start DESC`,
+    );
+    res.json(result.rows);
+  }),
+);
+
+app.post(
+  "/api/batches/:id/analyze",
+  asyncRoute(async (req, res) => {
+    const words = await pool.query(
+      `SELECT v.id,v.canonical_word word,v.core_meaning meaning FROM lingua_lab.vocabulary v JOIN lingua_lab.vocabulary_occurrences o ON o.vocabulary_id=v.id WHERE o.batch_id=$1 GROUP BY v.id ORDER BY v.canonical_word`,
+      [req.params.id],
+    );
+    if (!words.rowCount)
+      throw Object.assign(new Error("词汇批次不存在或没有词条"), {
+        status: 404,
+      });
+    const analysis = await analyzeVocabularyWithAI(
+      pool,
+      String(req.params.id),
+      words.rows,
+    );
+    const sourceByWord = new Map(
+      words.rows.map((row) => [String(row.word).toLowerCase(), row]),
+    );
+    const unique = new Set(
+      analysis.items.map((item) => item.word.toLowerCase()),
+    );
+    if (
+      unique.size !== words.rowCount ||
+      [...unique].some((word) => !sourceByWord.has(word))
+    )
+      throw Object.assign(
+        new Error("AI 词汇分析结果与原批次不一致，未写入数据库"),
+        { status: 502, code: "AI_RESULT_MISMATCH" },
+      );
+    await tx(async (client) => {
+      for (const item of analysis.items) {
+        const source = sourceByWord.get(item.word.toLowerCase())!;
+        await client.query(
+          `UPDATE lingua_lab.vocabulary SET part_of_speech=coalesce($2,part_of_speech),ipa_uk=coalesce($3,ipa_uk),ipa_us=coalesce($4,ipa_us),topics=$5,difficulty=$6,updated_at=clock_timestamp() WHERE id=$1`,
+          [
+            source.id,
+            item.partOfSpeech || null,
+            item.ipaUk || null,
+            item.ipaUs || null,
+            JSON.stringify(item.topics),
+            item.difficulty,
+          ],
+        );
+        await client.query(
+          `UPDATE lingua_lab.vocabulary_occurrences SET suggested_meaning=$3,validation_status=CASE WHEN $4='warning' THEN 'warning' ELSE validation_status END,validation_reason=CASE WHEN $4='warning' THEN concat_ws('；',nullif(validation_reason,''),$5) ELSE validation_reason END WHERE batch_id=$1 AND vocabulary_id=$2`,
+          [
+            req.params.id,
+            source.id,
+            item.suggestedMeaning || null,
+            item.validationStatus,
+            item.validationReason || null,
+          ],
+        );
+      }
+      await client.query(
+        "INSERT INTO lingua_lab.learning_events(event_type,batch_id,metadata) VALUES('vocabulary_analyzed',$1,$2)",
+        [req.params.id, { count: analysis.items.length }],
+      );
+    });
+    res.json({
+      analyzed: analysis.items.length,
+      warnings: analysis.items.filter(
+        (item) => item.validationStatus === "warning",
+      ).length,
+    });
+  }),
+);
+
+app.get(
+  "/api/vocabulary",
+  asyncRoute(async (req, res) => {
+    const page = Math.max(1, Number(req.query.page || 1));
+    const pageSize = Math.min(
+      200,
+      Math.max(20, Number(req.query.pageSize || 50)),
+    );
+    const search = String(req.query.search || "").trim();
+    const params: unknown[] = [];
+    const where = search
+      ? (params.push(`%${search}%`),
+        `WHERE v.canonical_word ILIKE $1 OR v.core_meaning ILIKE $1`)
+      : "";
+    const list = await pool.query(
+      `SELECT v.*,array_remove(array_agg(DISTINCT b.label),NULL) batches,count(o.id)::int occurrence_rows FROM lingua_lab.vocabulary v LEFT JOIN lingua_lab.vocabulary_occurrences o ON o.vocabulary_id=v.id LEFT JOIN lingua_lab.vocabulary_batches b ON b.id=o.batch_id ${where} GROUP BY v.id ORDER BY v.canonical_word LIMIT $${params.length + 1} OFFSET $${params.length + 2}`,
+      [...params, pageSize, (page - 1) * pageSize],
+    );
+    const count = await pool.query(
+      `SELECT count(*)::int total FROM lingua_lab.vocabulary v ${where}`,
+      params,
+    );
+    res.json({ items: list.rows, total: count.rows[0].total, page, pageSize });
+  }),
+);
+
+app.patch(
+  "/api/vocabulary/:id/validation",
+  asyncRoute(async (req, res) => {
+    const body = z
+      .object({
+        occurrenceId: z.string().uuid(),
+        acceptSuggestion: z.boolean(),
+        canonicalWord: z.string().optional(),
+        meaning: z.string().optional(),
+      })
+      .parse(req.body);
+    const result = await tx(async (client) => {
+      const occurrence = await client.query(
+        "SELECT * FROM lingua_lab.vocabulary_occurrences WHERE id=$1 AND vocabulary_id=$2 FOR UPDATE",
+        [body.occurrenceId, req.params.id],
+      );
+      if (!occurrence.rowCount)
+        throw Object.assign(new Error("词汇记录不存在"), { status: 404 });
+      const word =
+        body.canonicalWord ||
+        (body.acceptSuggestion
+          ? occurrence.rows[0].suggested_word
+          : occurrence.rows[0].original_word);
+      if (word)
+        await client.query(
+          "UPDATE lingua_lab.vocabulary SET canonical_word=$2,normalized_word=lower($2),core_meaning=coalesce($3,core_meaning),updated_at=clock_timestamp() WHERE id=$1",
+          [req.params.id, word, body.meaning || null],
+        );
+      await client.query(
+        "UPDATE lingua_lab.vocabulary_occurrences SET validation_status=$2,user_confirmed=true WHERE id=$1",
+        [body.occurrenceId, body.acceptSuggestion ? "confirmed" : "rejected"],
+      );
+      return { ok: true };
+    });
+    res.json(result);
+  }),
+);
+
+app.post(
+  "/api/exams/generate",
+  asyncRoute(async (req, res) => {
+    const body = z
+      .object({ batchId: z.string().uuid(), title: z.string().min(1).max(200) })
+      .parse(req.body);
+    const words = await pool.query(
+      `SELECT v.canonical_word word,v.core_meaning meaning FROM lingua_lab.vocabulary v JOIN lingua_lab.vocabulary_occurrences o ON o.vocabulary_id=v.id WHERE o.batch_id=$1 AND o.validation_status<>'rejected' GROUP BY v.id ORDER BY v.canonical_word`,
+      [body.batchId],
+    );
+    if (!words.rowCount)
+      throw Object.assign(new Error("该批次没有可组卷的有效词汇"), {
+        status: 400,
+      });
+    const generated = await generateExamWithAI(pool, body.batchId, words.rows);
+    const examId = await tx((client) =>
+      persistGeneratedExam(
+        client,
+        body.batchId,
+        body.title,
+        generated,
+        process.env.AI_MODEL!,
+      ),
+    );
+    res.status(201).json({ id: examId });
+  }),
+);
+
+app.get(
+  "/api/exams",
+  asyncRoute(async (_req, res) => {
+    const result = await pool.query(
+      `SELECT e.*,b.label batch_label,a.id attempt_id,a.status attempt_status,a.score,a.max_score FROM lingua_lab.exams e JOIN lingua_lab.vocabulary_batches b ON b.id=e.batch_id LEFT JOIN LATERAL (SELECT * FROM lingua_lab.exam_attempts WHERE exam_id=e.id ORDER BY started_at DESC LIMIT 1) a ON true ORDER BY e.created_at DESC`,
+    );
+    res.json(result.rows);
+  }),
+);
+
+app.get(
+  "/api/exams/:id",
+  asyncRoute(async (req, res) => {
+    const exam = await pool.query(
+      "SELECT * FROM lingua_lab.exams WHERE id=$1",
+      [req.params.id],
+    );
+    if (!exam.rowCount)
+      throw Object.assign(new Error("考试不存在"), { status: 404 });
+    const questions = await pool.query(
+      `SELECT q.id,q.position,q.question_type,q.prompt,q.material,q.options,q.points,q.difficulty,q.audio_source,s.id section_id,s.section_type,s.title section_title,s.position section_position,s.instructions FROM lingua_lab.questions q JOIN lingua_lab.exam_sections s ON s.id=q.section_id WHERE s.exam_id=$1 ORDER BY s.position,q.position`,
+      [req.params.id],
+    );
+    res.json({ ...exam.rows[0], questions: questions.rows });
+  }),
+);
+
+app.post(
+  "/api/exams/:id/attempts",
+  asyncRoute(async (req, res) => {
+    const mode = z
+      .object({ mode: z.enum(["exam", "practice"]).default("exam") })
+      .parse(req.body).mode;
+    const existing = await pool.query(
+      "SELECT * FROM lingua_lab.exam_attempts WHERE exam_id=$1 AND status='in_progress' ORDER BY started_at DESC LIMIT 1",
+      [req.params.id],
+    );
+    if (existing.rowCount) return res.json(existing.rows[0]);
+    const result = await pool.query(
+      "INSERT INTO lingua_lab.exam_attempts(exam_id,mode) VALUES($1,$2) RETURNING *",
+      [req.params.id, mode],
+    );
+    await pool.query(
+      "UPDATE lingua_lab.exams SET status='in_progress' WHERE id=$1",
+      [req.params.id],
+    );
+    await pool.query(
+      "INSERT INTO lingua_lab.learning_events(event_type,exam_id,attempt_id) VALUES('exam_started',$1,$2)",
+      [req.params.id, result.rows[0].id],
+    );
+    res.status(201).json(result.rows[0]);
+  }),
+);
+
+app.get(
+  "/api/attempts/:id",
+  asyncRoute(async (req, res) => {
+    const attempt = await pool.query(
+      "SELECT * FROM lingua_lab.exam_attempts WHERE id=$1",
+      [req.params.id],
+    );
+    if (!attempt.rowCount)
+      throw Object.assign(new Error("作答记录不存在"), { status: 404 });
+    const answers = await pool.query(
+      "SELECT * FROM lingua_lab.answer_records WHERE attempt_id=$1",
+      [req.params.id],
+    );
+    res.json({ ...attempt.rows[0], answers: answers.rows });
+  }),
+);
+
+app.get(
+  "/api/attempts/:id/results",
+  asyncRoute(async (req, res) => {
+    const attempt = await pool.query(
+      "SELECT * FROM lingua_lab.exam_attempts WHERE id=$1 AND status IN ('submitted','scored')",
+      [req.params.id],
+    );
+    if (!attempt.rowCount)
+      throw Object.assign(new Error("考试尚未提交"), { status: 409 });
+    const items = await pool.query(
+      `SELECT q.id,q.prompt,q.question_type,q.correct_answer,q.explanation,q.points,s.title section_title,s.section_type,a.user_answer,a.is_correct,a.score,a.marked_for_review
+    FROM lingua_lab.questions q JOIN lingua_lab.exam_sections s ON s.id=q.section_id LEFT JOIN lingua_lab.answer_records a ON a.question_id=q.id AND a.attempt_id=$1 WHERE s.exam_id=$2 ORDER BY s.position,q.position`,
+      [req.params.id, attempt.rows[0].exam_id],
+    );
+    res.json({ attempt: attempt.rows[0], items: items.rows });
+  }),
+);
+
+app.put(
+  "/api/attempts/:attemptId/answers/:questionId",
+  asyncRoute(async (req, res) => {
+    const body = z
+      .object({
+        answer: z.unknown().optional(),
+        timeSpentSeconds: z.number().int().min(0).default(0),
+        confidence: z.number().int().min(1).max(5).optional(),
+        marked: z.boolean().default(false),
+      })
+      .parse(req.body);
+    const question = await pool.query(
+      "SELECT q.*,s.exam_id FROM lingua_lab.questions q JOIN lingua_lab.exam_sections s ON s.id=q.section_id WHERE q.id=$1",
+      [req.params.questionId],
+    );
+    if (!question.rowCount)
+      throw Object.assign(new Error("题目不存在"), { status: 404 });
+    const attempt = await pool.query(
+      "SELECT exam_id,status FROM lingua_lab.exam_attempts WHERE id=$1",
+      [req.params.attemptId],
+    );
+    if (
+      !attempt.rowCount ||
+      attempt.rows[0].exam_id !== question.rows[0].exam_id
+    )
+      throw Object.assign(new Error("作答记录不存在"), { status: 404 });
+    if (attempt.rows[0].status !== "in_progress")
+      throw Object.assign(new Error("考试已提交，不能继续修改答案"), {
+        status: 409,
+        code: "ATTEMPT_CLOSED",
+      });
+    const scored = objectiveScore(
+      body.answer,
+      question.rows[0].correct_answer,
+      Number(question.rows[0].points),
+    );
+    const result = await pool.query(
+      `INSERT INTO lingua_lab.answer_records(attempt_id,question_id,user_answer,correct_answer,is_correct,score,time_spent_seconds,confidence_level,marked_for_review)
+    VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9) ON CONFLICT(attempt_id,question_id) DO UPDATE SET user_answer=excluded.user_answer,is_correct=excluded.is_correct,score=excluded.score,time_spent_seconds=excluded.time_spent_seconds,confidence_level=excluded.confidence_level,marked_for_review=excluded.marked_for_review,attempt_count=lingua_lab.answer_records.attempt_count+1,updated_at=clock_timestamp() RETURNING *`,
+      [
+        req.params.attemptId,
+        req.params.questionId,
+        JSON.stringify(body.answer ?? null),
+        question.rows[0].correct_answer,
+        scored.isCorrect,
+        scored.score,
+        body.timeSpentSeconds,
+        body.confidence || null,
+        body.marked,
+      ],
+    );
+    await pool.query(
+      "UPDATE lingua_lab.exam_attempts SET current_question_id=$2 WHERE id=$1",
+      [req.params.attemptId, req.params.questionId],
+    );
+    await pool.query(
+      "INSERT INTO lingua_lab.learning_events(event_type,exam_id,attempt_id,question_id,metadata) VALUES('answer_saved',$1,$2,$3,$4)",
+      [
+        question.rows[0].exam_id,
+        req.params.attemptId,
+        req.params.questionId,
+        { timeSpentSeconds: body.timeSpentSeconds, marked: body.marked },
+      ],
+    );
+    res.json(result.rows[0]);
+  }),
+);
+
+app.post(
+  "/api/attempts/:id/recordings",
+  asyncRoute(async (req, res) => {
+    const body = z
+      .object({
+        questionId: z.string().uuid(),
+        mimeType: z.string(),
+        audioBase64: z.string().min(1),
+        durationSeconds: z.number().int().min(0),
+      })
+      .parse(req.body);
+    const relation = await pool.query(
+      `SELECT a.status FROM lingua_lab.exam_attempts a JOIN lingua_lab.exam_sections s ON s.exam_id=a.exam_id JOIN lingua_lab.questions q ON q.section_id=s.id WHERE a.id=$1 AND q.id=$2`,
+      [req.params.id, body.questionId],
+    );
+    if (!relation.rowCount)
+      throw Object.assign(new Error("作答记录不存在"), { status: 404 });
+    if (relation.rows[0].status !== "in_progress")
+      throw Object.assign(new Error("考试已提交，不能继续上传录音"), {
+        status: 409,
+        code: "ATTEMPT_CLOSED",
+      });
+    const answer = await pool.query(
+      `INSERT INTO lingua_lab.answer_records(attempt_id,question_id,user_answer)
+    VALUES($1,$2,$3) ON CONFLICT(attempt_id,question_id) DO UPDATE SET user_answer=excluded.user_answer,updated_at=clock_timestamp() RETURNING id`,
+      [req.params.id, body.questionId, { recorded: true }],
+    );
+    const answerId = answer.rows[0].id as string;
+    const extension = body.mimeType.includes("mp4") ? "m4a" : "webm";
+    const file = `${req.params.id}-${answerId}.${extension}`;
+    await writeFile(
+      resolve(dataDir, file),
+      Buffer.from(body.audioBase64, "base64"),
+    );
+    const result = await pool.query(
+      "INSERT INTO lingua_lab.speaking_recordings(answer_id,storage_path,duration_seconds) VALUES($1,$2,$3) RETURNING *",
+      [answerId, file, body.durationSeconds],
+    );
+    await pool.query(
+      "INSERT INTO lingua_lab.learning_events(event_type,attempt_id,metadata) VALUES('speaking_recorded',$1,$2)",
+      [
+        req.params.id,
+        { recordingId: result.rows[0].id, duration: body.durationSeconds },
+      ],
+    );
+    res.status(201).json({ ...result.rows[0], evaluationAvailable: false });
+  }),
+);
+
+app.post(
+  "/api/attempts/:id/submit",
+  asyncRoute(async (req, res) => {
+    const result = await tx(async (client) => {
+      const attempt = await client.query(
+        "SELECT * FROM lingua_lab.exam_attempts WHERE id=$1 FOR UPDATE",
+        [req.params.id],
+      );
+      if (!attempt.rowCount)
+        throw Object.assign(new Error("作答记录不存在"), { status: 404 });
+      const totals = await client.query(
+        `SELECT coalesce(sum(a.score),0)::numeric score,coalesce(sum(q.points) FILTER(WHERE q.correct_answer IS NOT NULL),0)::numeric max_score FROM lingua_lab.questions q JOIN lingua_lab.exam_sections s ON s.id=q.section_id LEFT JOIN lingua_lab.answer_records a ON a.question_id=q.id AND a.attempt_id=$1 WHERE s.exam_id=$2`,
+        [req.params.id, attempt.rows[0].exam_id],
+      );
+      if (attempt.rows[0].status !== "in_progress") return attempt.rows[0];
+      const time = await client.query(
+        "SELECT coalesce(sum(time_spent_seconds),0)::int total FROM lingua_lab.answer_records WHERE attempt_id=$1",
+        [req.params.id],
+      );
+      const updated = await client.query(
+        "UPDATE lingua_lab.exam_attempts SET status='scored',score=$2,max_score=$3,time_spent_seconds=$4,submitted_at=clock_timestamp() WHERE id=$1 RETURNING *",
+        [
+          req.params.id,
+          totals.rows[0].score,
+          totals.rows[0].max_score,
+          time.rows[0].total,
+        ],
+      );
+      await client.query(
+        "UPDATE lingua_lab.exams SET status='completed' WHERE id=$1",
+        [attempt.rows[0].exam_id],
+      );
+      await client.query(
+        "UPDATE lingua_lab.answer_records SET submitted_at=clock_timestamp() WHERE attempt_id=$1",
+        [req.params.id],
+      );
+      await client.query(`WITH performance AS (
+      SELECT qv.vocabulary_id,count(*) FILTER(WHERE a.is_correct IS NOT NULL)::int tested,
+        avg(CASE WHEN a.is_correct THEN 1.0 ELSE 0.0 END) FILTER(WHERE a.is_correct IS NOT NULL) accuracy
+      FROM lingua_lab.answer_records a JOIN lingua_lab.question_vocabulary qv ON qv.question_id=a.question_id
+      WHERE a.submitted_at IS NOT NULL GROUP BY qv.vocabulary_id)
+      UPDATE lingua_lab.vocabulary v SET mastery_status=CASE
+        WHEN p.tested>=3 AND p.accuracy>=0.85 THEN 'Mastered'
+        WHEN p.tested>=2 AND p.accuracy>=0.70 THEN 'Familiar'
+        WHEN p.tested>=2 AND p.accuracy<0.50 THEN 'Weak'
+        ELSE 'Learning' END,updated_at=clock_timestamp()
+      FROM performance p WHERE v.id=p.vocabulary_id`);
+      await client.query(
+        "INSERT INTO lingua_lab.learning_events(event_type,exam_id,attempt_id,metadata) VALUES('exam_completed',$1,$2,$3)",
+        [attempt.rows[0].exam_id, req.params.id, totals.rows[0]],
+      );
+      return updated.rows[0];
+    });
+    res.json(result);
+  }),
+);
+
+app.post(
+  "/api/attempts/:id/evaluate",
+  asyncRoute(async (req, res) => {
+    const attempt = await pool.query(
+      "SELECT * FROM lingua_lab.exam_attempts WHERE id=$1 AND status='scored'",
+      [req.params.id],
+    );
+    if (!attempt.rowCount)
+      throw Object.assign(new Error("考试尚未提交"), { status: 409 });
+    const subjective = await pool.query(
+      `SELECT q.id question_id,s.section_type,q.prompt,q.rubric,q.points,a.user_answer,r.transcript
+    FROM lingua_lab.answer_records a JOIN lingua_lab.questions q ON q.id=a.question_id JOIN lingua_lab.exam_sections s ON s.id=q.section_id
+    LEFT JOIN lingua_lab.speaking_recordings r ON r.answer_id=a.id
+    WHERE a.attempt_id=$1 AND q.correct_answer IS NULL AND a.user_answer IS NOT NULL AND (s.section_type<>'speaking' OR r.transcript IS NOT NULL)`,
+      [req.params.id],
+    );
+    if (!subjective.rowCount)
+      throw Object.assign(
+        new Error("没有可由 AI 批改的文字主观题；无转写的口语录音不会伪造评分"),
+        { status: 409, code: "NO_EVALUABLE_ANSWERS" },
+      );
+    const items = subjective.rows.map((row) => ({
+      questionId: row.question_id,
+      sectionType: row.section_type,
+      prompt: row.prompt,
+      rubric: row.rubric,
+      points: Number(row.points),
+      answer: row.transcript || row.user_answer,
+    }));
+    const evaluation = await evaluateAttemptWithAI(
+      pool,
+      String(req.params.id),
+      items,
+    );
+    const byId = new Map(items.map((item) => [item.questionId, item]));
+    if (
+      evaluation.evaluations.some(
+        (item) =>
+          !byId.has(item.questionId) ||
+          item.score > byId.get(item.questionId)!.points,
+      )
+    )
+      throw Object.assign(new Error("AI 批改结果与题目不一致，未写入数据库"), {
+        status: 502,
+        code: "AI_RESULT_MISMATCH",
+      });
+    await tx(async (client) => {
+      for (const item of evaluation.evaluations) {
+        const answer = await client.query(
+          "UPDATE lingua_lab.answer_records SET score=$3,updated_at=clock_timestamp() WHERE attempt_id=$1 AND question_id=$2 RETURNING id",
+          [req.params.id, item.questionId, item.score],
+        );
+        if (answer.rowCount)
+          await client.query(
+            `INSERT INTO lingua_lab.ai_feedback(attempt_id,answer_id,feedback_type,dimensions,content,model_name,prompt_version) VALUES($1,$2,'subjective_evaluation',$3,$4,$5,'lingua-subjective-evaluation-v1')`,
+            [
+              req.params.id,
+              answer.rows[0].id,
+              item.dimensions,
+              item.feedback,
+              process.env.AI_MODEL!,
+            ],
+          );
+      }
+      await client.query(
+        `INSERT INTO lingua_lab.ai_feedback(attempt_id,feedback_type,content,model_name,prompt_version) VALUES($1,'learning_report',$2,$3,'lingua-subjective-evaluation-v1')`,
+        [req.params.id, evaluation.report, process.env.AI_MODEL!],
+      );
+      const totals = await client.query(
+        `SELECT coalesce(sum(a.score),0)::numeric score,coalesce(sum(q.points),0)::numeric max_score FROM lingua_lab.questions q JOIN lingua_lab.exam_sections s ON s.id=q.section_id LEFT JOIN lingua_lab.answer_records a ON a.question_id=q.id AND a.attempt_id=$1 WHERE s.exam_id=$2`,
+        [req.params.id, attempt.rows[0].exam_id],
+      );
+      await client.query(
+        "UPDATE lingua_lab.exam_attempts SET score=$2,max_score=$3 WHERE id=$1",
+        [req.params.id, totals.rows[0].score, totals.rows[0].max_score],
+      );
+      await client.query(
+        "INSERT INTO lingua_lab.learning_events(event_type,exam_id,attempt_id,metadata) VALUES('ai_evaluation_completed',$1,$2,$3)",
+        [
+          attempt.rows[0].exam_id,
+          req.params.id,
+          { evaluated: evaluation.evaluations.length },
+        ],
+      );
+    });
+    res.json(evaluation);
+  }),
+);
+
+app.get(
+  "/api/attempts/:id/feedback",
+  asyncRoute(async (req, res) => {
+    const result = await pool.query(
+      "SELECT feedback_type,dimensions,content,model_name,prompt_version,created_at FROM lingua_lab.ai_feedback WHERE attempt_id=$1 ORDER BY created_at",
+      [req.params.id],
+    );
+    res.json(result.rows);
+  }),
+);
+
+app.get(
+  "/api/analytics",
+  asyncRoute(async (_req, res) => {
+    const [summary, mistakes, trend, mastery] = await Promise.all([
+      pool.query(
+        `SELECT count(DISTINCT a.id)::int attempts,coalesce(round(100*sum(r.score)/nullif(sum(q.points),0)),0)::int accuracy FROM lingua_lab.exam_attempts a LEFT JOIN lingua_lab.answer_records r ON r.attempt_id=a.id LEFT JOIN lingua_lab.questions q ON q.id=r.question_id WHERE a.status='scored' AND q.correct_answer IS NOT NULL`,
+      ),
+      pool.query(
+        `SELECT v.id,v.canonical_word,v.core_meaning,count(*)::int wrong_count FROM lingua_lab.answer_records a JOIN lingua_lab.question_vocabulary qv ON qv.question_id=a.question_id JOIN lingua_lab.vocabulary v ON v.id=qv.vocabulary_id WHERE a.is_correct=false GROUP BY v.id ORDER BY wrong_count DESC,v.canonical_word LIMIT 30`,
+      ),
+      pool.query(
+        `SELECT to_char(date_trunc('week',submitted_at AT TIME ZONE 'Asia/Shanghai'),'MM-DD') week,round(100*sum(score)/nullif(sum(max_score),0))::int score FROM lingua_lab.exam_attempts WHERE status='scored' GROUP BY date_trunc('week',submitted_at AT TIME ZONE 'Asia/Shanghai') ORDER BY min(submitted_at) DESC LIMIT 8`,
+      ),
+      pool.query(
+        "SELECT mastery_status,count(*)::int count FROM lingua_lab.vocabulary GROUP BY mastery_status ORDER BY mastery_status",
+      ),
+    ]);
+    res.json({
+      summary: summary.rows[0],
+      mistakes: mistakes.rows,
+      trend: trend.rows.reverse(),
+      mastery: mastery.rows,
+    });
+  }),
+);
+
+app.get(
+  "/api/export/:format",
+  asyncRoute(async (req, res) => {
+    const vocabulary = await pool.query(
+      `SELECT b.label batch,v.canonical_word word,v.core_meaning meaning,v.mastery_status,o.original_word,o.original_meaning,o.was_bold,o.validation_status,o.validation_reason FROM lingua_lab.vocabulary_occurrences o JOIN lingua_lab.vocabulary v ON v.id=o.vocabulary_id JOIN lingua_lab.vocabulary_batches b ON b.id=o.batch_id ORDER BY b.week_start,v.canonical_word`,
+    );
+    if (req.params.format === "json")
+      return res.json({
+        exportedAt: new Date().toISOString(),
+        vocabulary: vocabulary.rows,
+        exams: (
+          await pool.query("SELECT * FROM lingua_lab.exams ORDER BY created_at")
+        ).rows,
+        attempts: (
+          await pool.query(
+            "SELECT * FROM lingua_lab.exam_attempts ORDER BY started_at",
+          )
+        ).rows,
+        answers: (
+          await pool.query(
+            `SELECT a.*,q.question_type,s.section_type FROM lingua_lab.answer_records a JOIN lingua_lab.questions q ON q.id=a.question_id JOIN lingua_lab.exam_sections s ON s.id=q.section_id ORDER BY a.updated_at`,
+          )
+        ).rows,
+        feedback: (
+          await pool.query(
+            "SELECT * FROM lingua_lab.ai_feedback ORDER BY created_at",
+          )
+        ).rows,
+        learningEvents: (
+          await pool.query(
+            "SELECT * FROM lingua_lab.learning_events ORDER BY created_at",
+          )
+        ).rows,
+      });
+    if (req.params.format !== "csv")
+      throw Object.assign(new Error("不支持的导出格式"), { status: 400 });
+    const answers =
+      await pool.query(`SELECT e.title exam,s.title section,q.question_type,a.user_answer,a.score,a.is_correct,a.time_spent_seconds,a.submitted_at
+      FROM lingua_lab.answer_records a JOIN lingua_lab.questions q ON q.id=a.question_id JOIN lingua_lab.exam_sections s ON s.id=q.section_id JOIN lingua_lab.exams e ON e.id=s.exam_id ORDER BY a.updated_at`);
+    const rows: Array<Record<string, unknown>> = [
+      ...vocabulary.rows.map((row) => ({ record_type: "vocabulary", ...row })),
+      ...answers.rows.map((row) => ({
+        record_type: "answer",
+        ...row,
+        user_answer:
+          typeof row.user_answer === "string"
+            ? row.user_answer
+            : JSON.stringify(row.user_answer),
+      })),
+    ];
+    const escape = (value: unknown) =>
+      `"${String(value ?? "")
+        .replace(/^([=+\-@\t\r\n])/, "'$1")
+        .replace(/"/g, '""')}"`;
+    const headers = [...new Set(rows.flatMap((row) => Object.keys(row)))];
+    res
+      .type("text/csv")
+      .setHeader("content-disposition", "attachment; filename=lingua-lab.csv")
+      .send(
+        `\uFEFF${[headers, ...rows.map((row) => headers.map((key) => row[key]))].map((line) => line.map(escape).join(",")).join("\r\n")}`,
+      );
+  }),
+);
+
+app.use(
+  (error: ApiError, _req: Request, res: Response, _next: NextFunction) => {
+    const status = error instanceof z.ZodError ? 400 : error.status || 500;
+    const code =
+      error instanceof z.ZodError
+        ? "INVALID_REQUEST"
+        : error.code || (status === 500 ? "INTERNAL_ERROR" : "REQUEST_FAILED");
+    if (status >= 500) console.error(error);
+    res.status(status).json({
+      error: {
+        code,
+        message: status === 500 ? "服务暂时无法完成请求" : error.message,
+        details: error instanceof z.ZodError ? error.issues : undefined,
+      },
+    });
+  },
+);
+
+const host = process.env.HOST || "127.0.0.1";
+app.listen(port, host, () =>
+  console.log(`LINGUA LAB API listening on http://${host}:${port}`),
+);

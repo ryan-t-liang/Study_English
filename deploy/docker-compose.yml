@@ -1,0 +1,44 @@
+services:
+  postgres:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_DB: lingua_lab
+      POSTGRES_USER: lingua
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}
+    volumes:
+      - lingua-postgres:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U lingua -d lingua_lab"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+  api:
+    build: ..
+    environment:
+      DATABASE_URL: postgresql://lingua:${POSTGRES_PASSWORD}@postgres:5432/lingua_lab
+      PORT: 4320
+      HOST: 0.0.0.0
+      LINGUA_PERSONAL_TOKEN: ${LINGUA_PERSONAL_TOKEN}
+      AI_BASE_URL: ${AI_BASE_URL:-}
+      AI_API_KEY: ${AI_API_KEY:-}
+      AI_MODEL: ${AI_MODEL:-qwen-plus}
+      DATA_DIR: /data
+    volumes:
+      - lingua-data:/data
+    ports:
+      - "127.0.0.1:4320:4320"
+    depends_on:
+      postgres:
+        condition: service_healthy
+  migrate:
+    build: ..
+    command: ["npm", "run", "db:migrate"]
+    profiles: ["tools"]
+    environment:
+      DATABASE_URL: postgresql://lingua:${POSTGRES_PASSWORD}@postgres:5432/lingua_lab
+    depends_on:
+      postgres:
+        condition: service_healthy
+volumes:
+  lingua-postgres:
+  lingua-data:

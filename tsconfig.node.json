@@ -1,4 +1,14 @@
 {
-  "compilerOptions": {"composite": true, "target": "ES2022", "skipLibCheck": true, "module": "ESNext", "moduleResolution": "Bundler", "allowImportingTsExtensions": true, "strict": true, "noEmit": true, "types": ["node"]},
-  "include": ["vite.config.ts", "server", "tests", "src/lib/time.ts", "src/lib/beijing-time.ts", "src/lib/csv.ts", "src/types.ts"]
+  "compilerOptions": {
+    "target": "ES2022",
+    "composite": true,
+    "skipLibCheck": true,
+    "module": "ESNext",
+    "moduleResolution": "Bundler",
+    "allowImportingTsExtensions": true,
+    "strict": true,
+    "noEmit": true,
+    "types": ["node"]
+  },
+  "include": ["vite.config.ts", "server", "tests"]
 }

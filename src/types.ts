@@ -1,77 +1,124 @@
-export type Task = {
-  id: string;
-  name: string;
-  description?: string;
-  status: "open" | "completed" | "archived";
-  todaySeconds: number;
-  totalSeconds: number;
-  lastStartedAt?: string | null;
-};
-export type Project = {
-  id: string;
-  name: string;
-  description?: string;
-  color: string;
-  status: "active" | "archived";
-  tasks: Task[];
-};
-export type Running = {
-  id: string;
-  taskId: string;
-  taskName: string;
-  projectId: string;
-  projectName: string;
-  color: string;
-  startedAt: string;
-};
+export type Page =
+  | "dashboard"
+  | "vocabulary"
+  | "import"
+  | "exams"
+  | "mistakes"
+  | "analytics"
+  | "settings";
 export type Dashboard = {
-  projects: Project[];
-  running: Running | null;
-  todaySeconds: number;
-  asOf: string;
+  vocabulary_count: number;
+  exam_count: number;
+  weak_count: number;
+  week_words: number;
+  latestExam: null | {
+    id: string;
+    title: string;
+    status: string;
+    coverage_total: number;
+    coverage_verified: number;
+    score?: number;
+    max_score?: number;
+    attempt_id?: string;
+    attempt_status?: string;
+  };
+  skills: Array<{ section_type: string; score: number }>;
+  batches: Array<{
+    id: string;
+    label: string;
+    week_start: string;
+    item_count: number;
+    exam_count: number;
+  }>;
 };
-export type Entry = {
-  id: string;
-  startedAt: string;
-  endedAt: string | null;
-  stopReason: string | null;
-  note?: string;
-  taskId: string;
-  taskName: string;
-  projectId: string;
-  projectName: string;
-  color: string;
-  revision?: number;
-};
-export type EntryPage = {
-  entries: Entry[];
-  pageSize: 50 | 100 | 200;
-  totalCount: number;
-  totalSeconds: number;
-  snapshotAt: string;
-  nextCursor: string | null;
-};
-export type DeviceInfo = {
+export type Batch = {
   id: string;
   label: string;
-  createdAt: string;
-  lastUsedAt: string | null;
+  week_start: string;
+  item_count: number;
+  occurrences: number;
+  warnings: number;
+  source_type: string;
 };
-export type ResetDeviceAuthResult = {
-  localCleared: boolean;
-  serverRevoked: boolean;
-  message: string;
+export type ImportRow = {
+  sequence?: number;
+  word: string;
+  meaning: string;
+  wasBold: boolean;
+  suggestedWord?: string | null;
+  validationStatus?: string;
+  validationReason?: string | null;
 };
-export type ReportData = {
-  rangeStart: string;
-  rangeEnd: string;
-  timezone: string;
-  totalSeconds: number;
-  workDays: number;
-  maxDaySeconds: number;
-  projectCount: number;
-  taskCount: number;
-  daily: { date: string; seconds: number }[];
-  projects: { id: string; name: string; color: string; seconds: number }[];
-  tasks: { id: string; name: string; project_id: string; project_name: string; seconds: number }[];
+export type Vocabulary = {
+  id: string;
+  canonical_word: string;
+  core_meaning: string;
+  part_of_speech?: string;
+  ipa_uk?: string;
+  topics: string[];
+  difficulty: string;
+  mastery_status: string;
+  occurrence_count: number;
+  batches: string[];
+};
+export type Exam = {
+  id: string;
+  title: string;
+  status: string;
+  batch_label: string;
+  coverage_total: number;
+  coverage_verified: number;
+  attempt_id?: string;
+  attempt_status?: string;
+  score?: number;
+  max_score?: number;
+};
+export type Question = {
+  id: string;
+  position: number;
+  question_type: string;
+  prompt: string;
+  material?: string;
+  options: string[];
+  points: number;
+  difficulty: string;
+  audio_source?: string;
+  section_id: string;
+  section_type: string;
+  section_title: string;
+  instructions: string;
+};
+export type ExamDetail = Exam & {
+  duration_minutes: number;
+  questions: Question[];
+};
+export type Attempt = {
+  id: string;
+  exam_id: string;
+  status: string;
+  mode: "exam" | "practice";
+  current_question_id?: string;
+  answers?: Answer[];
+  score?: number;
+  max_score?: number;
+  started_at: string;
+};
+export type Answer = {
+  id: string;
+  question_id: string;
+  user_answer: unknown;
+  marked_for_review: boolean;
+  score?: number;
+  is_correct?: boolean;
+};
+export type Analytics = {
+  summary: { attempts: number; accuracy: number };
+  mistakes: Array<{
+    id: string;
+    canonical_word: string;
+    core_meaning: string;
+    wrong_count: number;
+  }>;
+  trend: Array<{ week: string; score: number }>;
+  mastery: Array<{ mastery_status: string; count: number }>;
 };

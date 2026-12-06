@@ -1,83 +1,141 @@
-import type { Dashboard, DeviceInfo, EntryPage, ResetDeviceAuthResult } from "../types";
-import { invoke } from "@tauri-apps/api/core";
-const base = import.meta.env.VITE_API_BASE_URL ?? "http://127.0.0.1:4318";
-const user = "00000000-0000-4000-8000-000000000001";
-async function request<T>(path: string, init?: RequestInit): Promise<T> {
-  if ("__TAURI_INTERNALS__" in window) {
-    return invoke<T>("api_request", {
-      method: init?.method ?? "GET",
-      path,
-      body: typeof init?.body === "string" ? JSON.parse(init.body) : null,
-    });
+const base = import.meta.env.VITE_API_BASE || "http://127.0.0.1:4320";
+const token = import.meta.env.VITE_PERSONAL_TOKEN || "";
+
+export class ApiError extends Error {
+  constructor(
+    message: string,
+    public code: string,
+    public status: number,
+  ) {
+    super(message);
   }
-  let r: Response;
-  try {
-    r = await fetch(base + path, { ...init, headers: { "content-type": "application/json", "x-time-tracker-user": user, ...init?.headers } });
-  } catch { throw new Error("连接异常，请检查网络后重试"); }
-  if (!r.ok) {
-    const b = await r.json().catch(() => ({}));
-    throw new Error(b.error?.message ?? b.error ?? `请求失败（${r.status}）`);
-  }
-  return r.json();
 }
+
+async function request<T>(path: string, init?: RequestInit): Promise<T> {
+  let response: Response;
+  try {
+    response = await fetch(`${base}${path}`, {
+      ...init,
+      headers: {
+        "content-type": "application/json",
+        ...(token ? { "x-lingua-token": token } : {}),
+        ...init?.headers,
+      },
+    });
+  } catch {
+    throw new ApiError(
+      "无法连接 LINGUA LAB 服务，请确认 API 已启动",
+      "NETWORK_ERROR",
+      0,
+    );
+  }
+  const data = await response.json().catch(() => ({}));
+  if (!response.ok)
+    throw new ApiError(
+      data?.error?.message || "请求失败",
+      data?.error?.code || "REQUEST_FAILED",
+      response.status,
+    );
+  return data as T;
+}
+
 export const api = {
-  connectionInfo: () => invoke<{ configured: boolean; apiBase?: string }>("connection_info"),
-  configureConnection: (apiBase: string, token: string) =>
-    invoke<{ configured: boolean; apiBase?: string }>("configure_connection", { apiBase, token }),
-  clearConnection: () => invoke<void>("clear_connection"),
-  profile: () => request<{ id: string; displayName: string; timezone: "Asia/Shanghai"; locale: "zh-CN" }>("/api/profile"),
-  device: () => request<DeviceInfo>("/api/device"),
-  resetDeviceAuth: () => invoke<ResetDeviceAuthResult>("reset_device_auth"),
-  requestMenuSync: () => invoke<void>("request_menu_sync"),
-  dashboard: () => request<Dashboard>("/api/dashboard"),
-  entries: (query = "") => request<EntryPage>(`/api/entries${query}`),
-  allEntries: async (query = "") => {
-    const params = new URLSearchParams(query.startsWith("?") ? query.slice(1) : query);
-    params.set("pageSize", "200");
-    const entries: EntryPage["entries"] = [];
-    let snapshot = "", cursor = "";
-    do {
-      if (snapshot) params.set("snapshot", snapshot);
-      if (cursor) params.set("cursor", cursor); else params.delete("cursor");
-      const page = await request<EntryPage>(`/api/entries?${params}`);
-      snapshot = page.snapshotAt;
-      cursor = page.nextCursor ?? "";
-      entries.push(...page.entries);
-    } while (cursor);
-    return entries;
-  },
-  reports: (query: string) => request<import("../types").ReportData>(`/api/reports?${query}`),
-  createProject: (body: {
-    name: string;
-    description?: string;
-    color: string;
-  }) =>
-    request("/api/projects", { method: "POST", body: JSON.stringify(body) }),
-  createTask: (body: {
-    projectId: string;
-    name: string;
-    description?: string;
-    start: boolean;
-  }) => request("/api/tasks", { method: "POST", body: JSON.stringify(body) }),
-  start: (id: string) => request(`/api/tasks/${id}/start`, { method: "POST" }),
-  stop: () => request("/api/timer/stop", { method: "POST" }),
-  updateProject: (id: string, body: Record<string, unknown>) =>
-    request(`/api/projects/${id}`, {
-      method: "PATCH",
+  base,
+  health: () => request<{ status: string; aiConfigured: boolean }>("/health"),
+  dashboard: () => request<import("../types").Dashboard>("/api/dashboard"),
+  batches: () => request<import("../types").Batch[]>("/api/batches"),
+  preview: (body: unknown) =>
+    request<{
+      rows: import("../types").ImportRow[];
+      total: number;
+      warnings: number;
+      boldCount: number;
+    }>("/api/import/preview", { method: "POST", body: JSON.stringify(body) }),
+  confirmImport: (body: unknown) =>
+    request<{ id: string }>("/api/import/confirm", {
+      method: "POST",
       body: JSON.stringify(body),
     }),
-  updateTask: (id: string, body: Record<string, unknown>) =>
-    request(`/api/tasks/${id}`, {
-      method: "PATCH",
+  analyzeBatch: (id: string) =>
+    request<{ analyzed: number; warnings: number }>(
+      `/api/batches/${id}/analyze`,
+      { method: "POST", body: "{}" },
+    ),
+  vocabulary: (search = "", page = 1) =>
+    request<{ items: import("../types").Vocabulary[]; total: number }>(
+      `/api/vocabulary?search=${encodeURIComponent(search)}&page=${page}`,
+    ),
+  exams: () => request<import("../types").Exam[]>("/api/exams"),
+  generateExam: (batchId: string, title: string) =>
+    request<{ id: string }>("/api/exams/generate", {
+      method: "POST",
+      body: JSON.stringify({ batchId, title }),
+    }),
+  exam: (id: string) =>
+    request<import("../types").ExamDetail>(`/api/exams/${id}`),
+  startAttempt: (id: string, mode: "exam" | "practice") =>
+    request<import("../types").Attempt>(`/api/exams/${id}/attempts`, {
+      method: "POST",
+      body: JSON.stringify({ mode }),
+    }),
+  attempt: (id: string) =>
+    request<import("../types").Attempt>(`/api/attempts/${id}`),
+  results: (id: string) =>
+    request<{
+      attempt: import("../types").Attempt;
+      items: Array<{
+        id: string;
+        prompt: string;
+        question_type: string;
+        correct_answer: unknown;
+        explanation?: string;
+        points: number;
+        section_title: string;
+        section_type: string;
+        user_answer: unknown;
+        is_correct?: boolean;
+        score?: number;
+      }>;
+    }>(`/api/attempts/${id}/results`),
+  saveAnswer: (attemptId: string, questionId: string, body: unknown) =>
+    request<import("../types").Answer>(
+      `/api/attempts/${attemptId}/answers/${questionId}`,
+      { method: "PUT", body: JSON.stringify(body) },
+    ),
+  submit: (attemptId: string) =>
+    request<import("../types").Attempt>(`/api/attempts/${attemptId}/submit`, {
+      method: "POST",
+      body: "{}",
+    }),
+  evaluate: (attemptId: string) =>
+    request<{ evaluations: unknown[]; report: unknown }>(
+      `/api/attempts/${attemptId}/evaluate`,
+      { method: "POST", body: "{}" },
+    ),
+  feedback: (attemptId: string) =>
+    request<
+      Array<{
+        feedback_type: string;
+        content: unknown;
+        dimensions: unknown;
+        model_name: string;
+        prompt_version: string;
+      }>
+    >(`/api/attempts/${attemptId}/feedback`),
+  recording: (attemptId: string, body: unknown) =>
+    request(`/api/attempts/${attemptId}/recordings`, {
+      method: "POST",
       body: JSON.stringify(body),
     }),
-  createEntry: (body: Record<string, unknown>) =>
-    request("/api/entries", { method: "POST", body: JSON.stringify(body) }),
-  updateEntry: (id: string, body: Record<string, unknown>) =>
-    request(`/api/entries/${id}`, {
-      method: "PATCH",
-      body: JSON.stringify(body),
-    }),
-  deleteEntry: (id: string) =>
-    request(`/api/entries/${id}`, { method: "DELETE" }),
+  analytics: () => request<import("../types").Analytics>("/api/analytics"),
+  exportUrl: (format: "csv" | "json") =>
+    `${base}/api/export/${format}${token ? `?token=${encodeURIComponent(token)}` : ""}`,
 };
+
+export async function fileToBase64(file: File) {
+  const bytes = new Uint8Array(await file.arrayBuffer());
+  let binary = "";
+  for (let index = 0; index < bytes.length; index += 0x8000)
+    binary += String.fromCharCode(...bytes.subarray(index, index + 0x8000));
+  return btoa(binary);
+}

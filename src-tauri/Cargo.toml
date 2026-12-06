@@ -1,23 +1,18 @@
 [package]
-name = "desktop-time-tracker"
-version = "3.1.1"
-description = "A focused desktop time tracker"
+name = "lingua-lab"
+version = "0.1.0"
+description = "Personal English Assessment System"
 authors = ["Ryan T. Liang"]
 edition = "2021"
 
 [lib]
-name = "desktop_time_tracker_lib"
+name = "lingua_lab_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
-tauri = { version = "2", features = ["tray-icon", "image-png"] }
-tauri-plugin-autostart = "2"
+tauri = { version = "2", features = [] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-reqwest = { version = "0.12", features = ["json"] }
-tokio = { version = "1", features = ["time"] }
-chrono = "0.4"
-keyring = { version = "3", features = ["apple-native"] }

@@ -1,47 +1,82 @@
-# 时光（Desktop Time Tracker）
+# LINGUA LAB
 
-Tauri + React + TypeScript 桌面工时工具。正式数据通过 HTTPS Node API 写入 PostgreSQL `time_tracker` Schema；DMG 不包含数据库凭据、SSH 配置或设备令牌。
+个人使用的桌面端英语综合评估系统。它把每周词汇导入、AI 词汇审核、六类综合试卷、真实作答记录、口语录音、主观题批改、错题与学习分析串成一个可持续的数据闭环。
 
-## 架构
+## 技术架构
 
-- `src/`：今日计时、项目、服务端分页记录、全量筛选 CSV、北京时间统计和设置。
-- `server/`：设备认证、API、数据库事务和审计。
-- `migrations/`：有迁移账本的增量 PostgreSQL Migration。
-- `src-tauri/`：Keychain API 代理、macOS 窗口、Menu Bar、开机启动和关闭到菜单栏。
-- `deploy/`：隔离 UAT API Compose 与 Nginx location。
+- 桌面端：Tauri 2 + React 19 + TypeScript + Vite
+- API：Node.js + Express + Zod
+- 数据库：PostgreSQL 17，独立 `lingua_lab` Schema
+- AI：OpenAI-compatible Chat Completions 接口，服务端环境变量配置
+- 文件：XLSX 在服务端安全解包解析；口语录音保存在 `DATA_DIR`
 
-同一用户的写入先获得 PostgreSQL transaction advisory lock。`time_entries_one_running_per_user` 保证唯一运行记录；`time_entries_no_overlap_per_user` 使用 `[start,end)` 排他区间保证任何有效工时不重叠。
+浏览器和 Tauri 页面只调用 API。AI Key、数据库凭据和完整评分提示词不会进入前端包。
 
-## 本地开发
+## 本地启动
+
+需要 Node.js 22、Rust/Tauri 构建环境和 PostgreSQL 17。
 
 ```bash
-npm install
-export DATABASE_URL='postgresql://...'
+cp .env.example .env
+npm ci
 npm run db:migrate
-export TIME_TRACKER_DEV_USER_ID='00000000-0000-4000-8000-000000000001'
 npm run api:dev
 ```
 
-另开终端执行：
+另开终端：
 
 ```bash
 npm run desktop:dev
 ```
 
-固定开发用户只在 `TIME_TRACKER_AUTH_MODE=development` 且 `NODE_ENV` 不是 `production` 时生效。正式模式只接受可撤销设备令牌。
+Web 调试可执行 `npm run dev`，访问 `http://127.0.0.1:1420`。
 
-## 测试与构建
+## Docker 后端
 
 ```bash
-npm run typecheck
-npm test
-DATABASE_URL='postgresql://test...' npm run test:integration
+cp .env.example .env
+docker compose -f deploy/docker-compose.yml up -d postgres
+docker compose -f deploy/docker-compose.yml --profile tools run --rm migrate
+docker compose -f deploy/docker-compose.yml up -d api
+```
+
+数据库没有向宿主机公开端口；Migration 通过同一 Compose 私有网络中的一次性工具容器执行。
+
+## AI 配置
+
+配置 `.env` 中的 `AI_BASE_URL`、`AI_API_KEY` 和 `AI_MODEL`。未配置时，导入、词汇库、考试作答、导出等非 AI 功能仍可使用；AI 分析、组卷和主观题批改会明确返回 `AI_NOT_CONFIGURED`，不会生成伪结果。
+
+AI 流程包括：
+
+- 词汇质量审核与主题分类（原始词和释义不被覆盖）
+- 六部分综合考试生成与 Schema 校验
+- 服务端缺词补题和数据库覆盖率二次校验
+- 写作、翻译及有可靠转写的口语批改
+- 基于真实作答记录的学习建议
+
+## 构建
+
+```bash
 npm run build
 npm run desktop:build
 ```
 
-DMG 位于 `src-tauri/target/release/bundle/dmg/`。当前使用 ad-hoc 签名，可做受控安装；公开分发仍需 Apple Developer ID 与 notarization。
+macOS 产物位于：
 
-V3.1.1 Final 的冻结结论、完整回归结果和已知问题记录见 [docs/V3.1.1-FINAL-TEST-REPORT-2026-12-02.md](docs/V3.1.1-FINAL-TEST-REPORT-2026-12-02.md) 与 [docs/V3.1.1-FINAL-ISSUES-2026-12-02.md](docs/V3.1.1-FINAL-ISSUES-2026-12-02.md)。V3.1 基线记录保留在 [docs/V3.1-RELEASE-2026-12-02.md](docs/V3.1-RELEASE-2026-12-02.md)。
+- `src-tauri/target/release/bundle/macos/LINGUA LAB.app`
+- `src-tauri/target/release/bundle/dmg/LINGUA LAB_<version>_aarch64.dmg`
 
-V3.1.1 的桌面交互与图标热修验证见 [docs/V3.1.1-UI-HOTFIX-2026-12-02.md](docs/V3.1.1-UI-HOTFIX-2026-12-02.md)。
+本地构建使用 ad-hoc 签名，没有 Apple notarization。首次在其他 Mac 打开时可能需要在“隐私与安全性”中确认。
+
+## 测试
+
+```bash
+npm run typecheck
+npm test
+DATABASE_URL=postgresql://... npm run db:migrate
+DATABASE_URL=postgresql://... npm run test:integration
+```
+
+真实样本 `English单词默写回顾.xlsx` 的验收断言为 623 个唯一词、56 个加粗来源标记；测试只读取用户本地文件，不提交到 Git。
+
+更多信息见 [架构说明](docs/ARCHITECTURE.md)、[API 文档](docs/API.md)、[数据字典](docs/DATA_DICTIONARY.md) 和 [测试报告](docs/TEST_REPORT.md)。

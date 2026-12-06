@@ -1,10 +1,6 @@
 {
   "identifier": "default",
-  "description": "Main window permissions",
+  "description": "LINGUA LAB main window",
   "windows": ["main"],
-  "permissions": [
-    "core:default",
-    "core:window:allow-start-dragging",
-    "autostart:default"
-  ]
+  "permissions": ["core:default"]
 }

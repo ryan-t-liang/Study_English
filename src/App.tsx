@@ -1,1188 +1,1612 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type MouseEvent as ReactMouseEvent } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
-  Archive,
   BarChart3,
-  CalendarDays,
-  Check,
-  ChevronDown,
+  BookOpen,
+  Brain,
+  CheckCircle2,
+  ChevronLeft,
   ChevronRight,
-  CirclePlay,
+  CircleAlert,
   Clock3,
   Download,
-  FolderKanban,
-  History,
-  MoreHorizontal,
+  FileSpreadsheet,
+  FlaskConical,
+  Headphones,
+  Home,
+  Library,
+  Loader2,
+  Mic,
   Pause,
-  Pencil,
   Play,
   Plus,
   RotateCcw,
   Search,
   Settings,
-  Square,
-  Trash2,
+  Sparkles,
+  Upload,
+  Volume2,
   X,
 } from "lucide-react";
-import { api } from "./lib/api";
-import { listen } from "@tauri-apps/api/event";
-import { getCurrentWindow } from "@tauri-apps/api/window";
-import { t } from "./lib/i18n";
-import { createCsv } from "./lib/csv";
-import { beijingDate, beijingDateTimeInput, beijingDayStart, beijingMonthEnd, beijingMonthStart, beijingWeekEnd, beijingWeekStart, formatBeijing, formatBeijingCsv, nextBeijingDayStart, parseBeijingDateTime, shiftBeijingDate } from "./lib/beijing-time";
-import { duration, formatDuration } from "./lib/time";
-import type { Dashboard, Entry, Project, ReportData, Running, Task } from "./types";
+import { api, ApiError, fileToBase64 } from "./lib/api";
+import type {
+  Analytics,
+  Answer,
+  Batch,
+  Dashboard,
+  Exam,
+  ExamDetail,
+  ImportRow,
+  Page,
+  Question,
+  Vocabulary,
+} from "./types";
 
-type Page = "today" | "projects" | "entries" | "reports";
-type Modal =
-  | { type: "project"; project?: Project }
-  | { type: "task"; projectId?: string; task?: Task }
-  | { type: "entry"; entry?: Entry }
-  | null;
-const nav = [
-  { id: "today" as const, icon: Clock3 },
-  { id: "projects" as const, icon: FolderKanban },
-  { id: "entries" as const, icon: History },
-  { id: "reports" as const, icon: BarChart3 },
+const nav: Array<{ id: Page; label: string; icon: typeof Home }> = [
+  { id: "dashboard", label: "学习总览", icon: Home },
+  { id: "vocabulary", label: "词汇库", icon: Library },
+  { id: "import", label: "每周导入", icon: Upload },
+  { id: "exams", label: "考试中心", icon: FileSpreadsheet },
+  { id: "mistakes", label: "错题复习", icon: RotateCcw },
+  { id: "analytics", label: "学习分析", icon: BarChart3 },
+  { id: "settings", label: "系统设置", icon: Settings },
 ];
 
-function startWindowDrag(event: ReactMouseEvent<HTMLElement>) {
-  if (
-    event.button !== 0 ||
-    (event.target as HTMLElement).closest("button, input, select, textarea, a")
-  ) return;
-  if ("__TAURI_INTERNALS__" in window) {
-    event.preventDefault();
-    void getCurrentWindow().startDragging().catch((error) => {
-      console.error("Unable to start native window dragging", error);
-    });
-  }
-}
-
 export default function App() {
-  const [page, setPage] = useState<Page>("today");
-  const [settings, setSettings] = useState(false);
-  const [data, setData] = useState<Dashboard | null>(null);
-  const [recordsRefresh, setRecordsRefresh] = useState(0);
-  const [error, setError] = useState("");
-  const [loading, setLoading] = useState(true);
-  const [modal, setModal] = useState<Modal>(null);
-  const [theme, setTheme] = useState<"light" | "dark">(
-    (localStorage.getItem("tt-theme") as "light" | "dark") || "light",
-  );
-  const searchRef = useRef<HTMLInputElement>(null);
-  const load = useCallback(async () => {
-    try {
-      setError("");
-      const dashboard = await api.dashboard();
-      setData(dashboard);
-    } catch (reason) {
-      setError(reason instanceof Error ? reason.message : t("state.offline"));
-    } finally {
-      setLoading(false);
-    }
-  }, []);
-  useEffect(() => {
-    load();
-    const refresh = setInterval(load, 30_000);
-    return () => clearInterval(refresh);
-  }, [load]);
-  useEffect(() => {
-    if (!("__TAURI_INTERNALS__" in window)) return;
-    let unlisten: (() => void) | undefined;
-    void listen("timer-state-changed", () => void load()).then((dispose) => {
-      unlisten = dispose;
-    });
-    return () => unlisten?.();
-  }, [load]);
-  useEffect(() => {
-    document.documentElement.dataset.theme = theme;
-    localStorage.setItem("tt-theme", theme);
-  }, [theme]);
-  useEffect(() => {
-    const shortcut = (event: KeyboardEvent) => {
-      if (!event.metaKey) return;
-      if (event.key.toLowerCase() === "k") {
-        event.preventDefault();
-        setSettings(false);
-        setPage("today");
-        requestAnimationFrame(() => searchRef.current?.focus());
-      }
-      if (event.key.toLowerCase() === "n") {
-        event.preventDefault();
-        setModal({ type: "task" });
-      }
-    };
-    window.addEventListener("keydown", shortcut);
-    return () => window.removeEventListener("keydown", shortcut);
-  }, []);
-  const action = async (work: () => Promise<unknown>, syncMenu = false) => {
-    try {
-      setError("");
-      await work();
-      if (syncMenu && "__TAURI_INTERNALS__" in window) await api.requestMenuSync().catch(() => undefined);
-      await load();
-      setRecordsRefresh((value) => value + 1);
-    } catch (reason) {
-      setError(reason instanceof Error ? reason.message : t("state.failed"));
-    }
+  const [page, setPage] = useState<Page>("dashboard");
+  const [examSession, setExamSession] = useState<{
+    examId: string;
+    attemptId: string;
+  } | null>(null);
+  const [reviewAttemptId, setReviewAttemptId] = useState<string | null>(null);
+  const [toast, setToast] = useState<{
+    type: "ok" | "error";
+    text: string;
+  } | null>(null);
+  const notify = (text: string, type: "ok" | "error" = "ok") => {
+    setToast({ type, text });
+    window.setTimeout(() => setToast(null), 4200);
   };
-  const title = settings ? t("common.settings") : t(`nav.${page}` as "nav.today");
+  if (examSession)
+    return (
+      <ExamRunner
+        {...examSession}
+        close={() => {
+          setExamSession(null);
+          setPage("exams");
+        }}
+        notify={notify}
+      />
+    );
+  if (reviewAttemptId)
+    return (
+      <ReviewPanel
+        attemptId={reviewAttemptId}
+        close={() => setReviewAttemptId(null)}
+        notify={notify}
+      />
+    );
   return (
-    <div className="desktop-app">
-      <header className="titlebar" onMouseDown={startWindowDrag}>
-        <div>
-          <h1>{title}</h1>
-          {page === "today" && !settings && (
-            <span>{dateLabel(new Date())}</span>
-          )}
+    <div className="app-shell">
+      <aside className="sidebar">
+        <div className="brand">
+          <div className="brand-mark">LL</div>
+          <div>
+            <strong>LINGUA LAB</strong>
+            <span>Personal English Assessment</span>
+          </div>
         </div>
-        <div className="header-tools">
-          {!settings && (
-            <button
-              className="icon-button"
-              aria-label={t("common.settings")}
-              onClick={() => setSettings(true)}
-            >
-              <Settings size={17} />
-            </button>
-          )}
-          {(page === "today" || page === "projects") && !settings && (
-            <button
-              className="accent-button"
-              onClick={() => setModal({ type: "task" })}
-            >
-              <Plus size={16} />
-              {t("common.new")}
-            </button>
-          )}
-          {settings && (
-            <button className="plain-button" onClick={() => setSettings(false)}>
-              {t("common.done")}
-            </button>
-          )}
-        </div>
-      </header>
-      {error && (
-        <div className="inline-error">
-          <span>{error}</span>
-          <button onClick={load}>{t("common.retry")}</button>
-        </div>
-      )}
-      <main className="viewport">
-        {loading ? (
-          <div className="loading-state">{t("state.syncing")}</div>
-        ) : (
-          (settings ? (
-            <SettingsView theme={theme} setTheme={setTheme} onSaved={load} />
-          ) : (
-            data &&
-            <>
-              {page === "today" && (
-                <Today
-                  data={data}
-                  searchRef={searchRef}
-                  onStart={(taskId) => action(() => api.start(taskId), true)}
-                  onStop={() => action(api.stop, true)}
-                  onNewProject={() => setModal({ type: "project" })}
-                  onNewTask={(projectId) =>
-                    setModal({ type: "task", projectId })
-                  }
-                  onEditTask={(task) => setModal({ type: "task", task })}
-                />
-              )}
-              {page === "projects" && (
-                <Projects
-                  data={data}
-                  onEditProject={(project) =>
-                    setModal({ type: "project", project })
-                  }
-                  onNewProject={() => setModal({ type: "project" })}
-                  onNewTask={(projectId) =>
-                    setModal({ type: "task", projectId })
-                  }
-                  onEditTask={(task) => setModal({ type: "task", task })}
-                  onUpdate={(kind, itemId, body) =>
-                    action(() =>
-                      kind === "project"
-                        ? api.updateProject(itemId, body)
-                        : api.updateTask(itemId, body),
-                    )
-                  }
-                />
-              )}
-              {page === "entries" && (
-                <EntriesView
-                  projects={data.projects}
-                  refreshKey={recordsRefresh}
-                  onNew={() => setModal({ type: "entry" })}
-                  onEdit={(entry) => setModal({ type: "entry", entry })}
-                  onDelete={(entry) =>
-                    confirm(`删除「${entry.taskName}」的这条工时？`) &&
-                    action(() => api.deleteEntry(entry.id))
-                  }
-                />
-              )}
-              {page === "reports" && (
-                <Reports />
-              )}
-            </>
-          ))
-        )}
-      </main>
-      {!settings && (
-        <nav className="bottom-nav">
+        <nav>
           {nav.map((item) => (
             <button
               key={item.id}
               className={page === item.id ? "active" : ""}
               onClick={() => setPage(item.id)}
             >
-              <item.icon size={19} />
-              <span>{t(`nav.${item.id}` as "nav.today")}</span>
+              <item.icon size={18} />
+              <span>{item.label}</span>
             </button>
           ))}
         </nav>
-      )}
-      {modal && data && (
-        <EditorModal
-          modal={modal}
-          projects={data.projects}
-          close={() => setModal(null)}
-          save={async (body) => {
-            await action(() => {
-              if (modal.type === "project")
-                return modal.project
-                  ? api.updateProject(modal.project.id, body)
-                  : api.createProject(
-                      body as {
-                        name: string;
-                        description?: string;
-                        color: string;
-                      },
-                    );
-              if (modal.type === "task")
-                return modal.task
-                  ? api.updateTask(modal.task.id, body)
-                  : api.createTask(
-                      body as {
-                        projectId: string;
-                        name: string;
-                        description?: string;
-                        start: boolean;
-                      },
-                    );
-              return modal.entry
-                ? api.updateEntry(modal.entry.id, body)
-                : api.createEntry(body);
-            }, modal.type === "task" && body.start === true);
-            setModal(null);
-          }}
+        <div className="sidebar-foot">
+          <span className="level">PETS-4</span>
+          <p>持续积累，真实评估</p>
+        </div>
+      </aside>
+      <main className="content">
+        <PageHeader page={page} />
+        <PageContent
+          page={page}
+          notify={notify}
+          startExam={setExamSession}
+          reviewAttempt={setReviewAttemptId}
         />
-      )}
-    </div>
-  );
-}
-
-function LiveDuration({
-  startedAt,
-  offset = 0,
-}: {
-  startedAt: string;
-  offset?: number;
-}) {
-  const [now, setNow] = useState(Date.now());
-  useEffect(() => {
-    const timer = setInterval(() => setNow(Date.now()), 1000);
-    return () => clearInterval(timer);
-  }, []);
-  return (
-    <>
-      {formatDuration(
-        offset +
-          Math.max(0, Math.floor((now - new Date(startedAt).getTime()) / 1000)),
-      )}
-    </>
-  );
-}
-
-function Today({
-  data,
-  searchRef,
-  onStart,
-  onStop,
-  onNewProject,
-  onNewTask,
-  onEditTask,
-}: {
-  data: Dashboard;
-  searchRef: React.RefObject<HTMLInputElement | null>;
-  onStart: (id: string) => void;
-  onStop: () => void;
-  onNewProject: () => void;
-  onNewTask: (id: string) => void;
-  onEditTask: (task: Task) => void;
-}) {
-  const [query, setQuery] = useState("");
-  const [expanded, setExpanded] = useState<Record<string, boolean>>(() =>
-    JSON.parse(localStorage.getItem("tt-expanded") || "{}"),
-  );
-  const toggle = (projectId: string) =>
-    setExpanded((current) => {
-      const next = { ...current, [projectId]: current[projectId] === false };
-      localStorage.setItem("tt-expanded", JSON.stringify(next));
-      return next;
-    });
-  const projects = useMemo(
-    () =>
-      data.projects
-        .filter((project) => project.status === "active")
-        .map((project) => ({
-          ...project,
-          tasks: project.tasks.filter(
-            (task) =>
-              task.status !== "archived" &&
-              `${project.name} ${task.name}`
-                .toLowerCase()
-                .includes(query.toLowerCase()),
-          ),
-        }))
-        .filter(
-          (project) =>
-            !query ||
-            project.name.toLowerCase().includes(query.toLowerCase()) ||
-            project.tasks.length,
-        ),
-    [data.projects, query],
-  );
-  return (
-    <div className="today-page">
-      <section className="today-summary">
-        <div>
-          <span>{t("today.total")}</span>
-          <strong>
-            {data.running ? (
-              <LiveDuration startedAt={data.asOf} offset={data.todaySeconds} />
+      </main>
+      {toast && (
+        <div className={`toast ${toast.type}`}>
+          <span>
+            {toast.type === "ok" ? (
+              <CheckCircle2 size={17} />
             ) : (
-              formatDuration(data.todaySeconds)
+              <CircleAlert size={17} />
             )}
-          </strong>
-        </div>
-        <CalendarDays size={21} />
-      </section>
-      <TimerCard
-        running={data.running}
-        projects={data.projects}
-        asOf={data.asOf}
-        onStop={onStop}
-      />
-      <label className="search-field">
-        <Search size={15} />
-        <input
-          ref={searchRef}
-          value={query}
-          onChange={(event) => setQuery(event.target.value)}
-          placeholder={t("today.search")}
-        />
-        <kbd>⌘K</kbd>
-      </label>
-      <section className="tree">
-        <div className="section-heading">
-          <span>{t("today.tree")}</span>
-          <button onClick={onNewProject}>
-            <Plus size={14} />
-            项目
-          </button>
-        </div>
-        {!projects.length ? (
-          <div className="compact-empty">{t("today.noMatch")}</div>
-        ) : (
-          projects.map((project) => {
-            const open = expanded[project.id] !== false;
-            const projectToday = project.tasks.reduce(
-              (sum, task) => sum + Number(task.todaySeconds || 0),
-              0,
-            );
-            return (
-              <div className="project-group" key={project.id}>
-                <div className="project-line">
-                  <button
-                    className="disclosure"
-                    onClick={() => toggle(project.id)}
-                  >
-                    {open ? (
-                      <ChevronDown size={15} />
-                    ) : (
-                      <ChevronRight size={15} />
-                    )}
-                  </button>
-                  <span
-                    className="color-dot"
-                    style={{ background: project.color }}
-                  />
-                  <button
-                    className="project-name"
-                    onClick={() => toggle(project.id)}
-                  >
-                    {project.name}
-                  </button>
-                  <time>{formatShort(projectToday)}</time>
-                  <button
-                    className="row-icon"
-                    aria-label={`在 ${project.name} 新建任务`}
-                    onClick={() => onNewTask(project.id)}
-                  >
-                    <Plus size={15} />
-                  </button>
-                </div>
-                {open && (
-                  <div className="task-list">
-                    {project.tasks
-                      .filter((task) => task.status === "open")
-                      .map((task) => (
-                        <TaskLine
-                          key={task.id}
-                          task={task}
-                          running={data.running}
-                          asOf={data.asOf}
-                          onStart={onStart}
-                          onStop={onStop}
-                          onEdit={onEditTask}
-                        />
-                      ))}
-                    {!project.tasks.some((task) => task.status === "open") && (
-                      <div className="no-task">{t("today.noTasks")}</div>
-                    )}
-                  </div>
-                )}
-              </div>
-            );
-          })
-        )}
-      </section>
-    </div>
-  );
-}
-
-function TimerCard({
-  running,
-  projects,
-  asOf,
-  onStop,
-}: {
-  running: Running | null;
-  projects: Project[];
-  asOf: string;
-  onStop: () => void;
-}) {
-  if (!running)
-    return (
-      <section className="timer-card idle">
-        <div className="timer-symbol">
-          <CirclePlay size={20} />
-        </div>
-        <div>
-          <strong>{t("timer.idle")}</strong>
-          <span>{t("timer.idleHint")}</span>
-        </div>
-      </section>
-    );
-  const task = projects
-    .flatMap((project) => project.tasks)
-    .find((item) => item.id === running.taskId);
-  return (
-    <section className="timer-card running">
-      <div className="timer-top">
-        <div>
-          <span className="eyebrow">
-            <i style={{ background: running.color }} />
-            {running.projectName}
           </span>
-          <strong>{running.taskName}</strong>
+          {toast.text}
         </div>
-        <button className="stop-button" onClick={onStop}>
-          <Square size={13} fill="currentColor" />
-          停止
-        </button>
-      </div>
-      <div className="live-time">
-        <LiveDuration startedAt={running.startedAt} />
-      </div>
-      <div className="timer-meta">
-        <span>
-          开始于{" "}
-          {formatBeijing(running.startedAt, {
-            hour: "2-digit",
-            minute: "2-digit",
-          })}
-        </span>
-        <span>
-          任务今日{" "}
-          <LiveDuration
-            startedAt={asOf}
-            offset={Number(task?.todaySeconds || 0)}
-          />
-        </span>
-      </div>
-    </section>
-  );
-}
-
-function TaskLine({
-  task,
-  running,
-  asOf,
-  onStart,
-  onStop,
-  onEdit,
-}: {
-  task: Task;
-  running: Running | null;
-  asOf: string;
-  onStart: (id: string) => void;
-  onStop: () => void;
-  onEdit: (task: Task) => void;
-}) {
-  const active = running?.taskId === task.id;
-  return (
-    <div className={`task-line ${active ? "active" : ""}`}>
-      <span className="status-ring">{active && <i />}</span>
-      <button className="task-title" onDoubleClick={() => onEdit(task)}>
-        {task.name}
-      </button>
-      <time>
-        {active ? (
-          <LiveDuration
-            startedAt={asOf}
-            offset={Number(task.todaySeconds || 0)}
-          />
-        ) : (
-          formatShort(Number(task.todaySeconds || 0))
-        )}
-      </time>
-      <button
-        className={`task-control ${active ? "stop" : "play"}`}
-        aria-label={active ? `停止 ${task.name}` : `开始 ${task.name}`}
-        onClick={() => (active ? onStop() : onStart(task.id))}
-      >
-        {active ? (
-          <Pause size={13} fill="currentColor" />
-        ) : (
-          <Play size={13} fill="currentColor" />
-        )}
-      </button>
+      )}
     </div>
   );
 }
 
-function Projects({
-  data,
-  onEditProject,
-  onNewProject,
-  onNewTask,
-  onEditTask,
-  onUpdate,
-}: {
-  data: Dashboard;
-  onEditProject: (project: Project) => void;
-  onNewProject: () => void;
-  onNewTask: (id: string) => void;
-  onEditTask: (task: Task) => void;
-  onUpdate: (
-    kind: "project" | "task",
-    id: string,
-    body: Record<string, unknown>,
-  ) => void;
-}) {
+function PageHeader({ page }: { page: Page }) {
+  const current = nav.find((item) => item.id === page)!;
   return (
-    <div className="list-page">
-      <div className="page-actions">
-        <span>
-          {
-            data.projects.filter((project) => project.status === "active")
-              .length
-          }{" "}
-          个进行中项目
+    <header className="page-header">
+      <div>
+        <span className="eyebrow">
+          LINGUA LAB ·{" "}
+          {new Intl.DateTimeFormat("zh-CN", {
+            timeZone: "Asia/Shanghai",
+            month: "long",
+            day: "numeric",
+            weekday: "long",
+          }).format(new Date())}
         </span>
-        <button onClick={onNewProject}>
-          <Plus size={14} />
-          新建项目
-        </button>
+        <h1>{current.label}</h1>
       </div>
-      {data.projects.map((project) => (
-        <section className={`manage-card ${project.status}`} key={project.id}>
-          <div className="manage-header">
-            <span className="color-dot" style={{ background: project.color }} />
-            <div>
-              <strong>{project.name}</strong>
-              <span>
-                {project.tasks.length} 个任务 ·{" "}
-                {formatShort(
-                  project.tasks.reduce(
-                    (sum, task) => sum + Number(task.totalSeconds || 0),
-                    0,
-                  ),
-                )}
-              </span>
-            </div>
-            <button
-              className="row-icon"
-              onClick={() => onNewTask(project.id)}
-              disabled={project.status === "archived"}
-            >
-              <Plus size={15} />
-            </button>
-            <button className="row-icon" onClick={() => onEditProject(project)}>
-              <Pencil size={14} />
-            </button>
-            <button
-              className="row-icon"
-              onClick={() =>
-                onUpdate("project", project.id, {
-                  status: project.status === "active" ? "archived" : "active",
-                })
-              }
-            >
-              {project.status === "active" ? (
-                <Archive size={14} />
-              ) : (
-                <RotateCcw size={14} />
-              )}
-            </button>
+      <div className="goal">
+        <span>目标</span>
+        <strong>PETS-3 通过 · PETS-4 训练</strong>
+      </div>
+    </header>
+  );
+}
+
+function PageContent({
+  page,
+  notify,
+  startExam,
+  reviewAttempt,
+}: {
+  page: Page;
+  notify: (text: string, type?: "ok" | "error") => void;
+  startExam: (value: { examId: string; attemptId: string }) => void;
+  reviewAttempt: (attemptId: string) => void;
+}) {
+  if (page === "dashboard")
+    return <DashboardView startExam={startExam} notify={notify} />;
+  if (page === "vocabulary") return <VocabularyView />;
+  if (page === "import") return <ImportView notify={notify} />;
+  if (page === "exams")
+    return (
+      <ExamCenter
+        startExam={startExam}
+        reviewAttempt={reviewAttempt}
+        notify={notify}
+      />
+    );
+  if (page === "mistakes") return <MistakesView />;
+  if (page === "analytics") return <AnalyticsView />;
+  return <SettingsView />;
+}
+
+function useLoad<T>(loader: () => Promise<T>, deps: unknown[] = []) {
+  const [data, setData] = useState<T | null>(null);
+  const [error, setError] = useState("");
+  const [loading, setLoading] = useState(true);
+  const load = useCallback(() => {
+    setLoading(true);
+    setError("");
+    return loader()
+      .then(setData)
+      .catch((reason) =>
+        setError(reason instanceof Error ? reason.message : "加载失败"),
+      )
+      .finally(() => setLoading(false));
+  }, deps);
+  useEffect(() => {
+    void load();
+  }, [load]);
+  return { data, error, loading, reload: load };
+}
+function State({
+  loading,
+  error,
+  children,
+}: {
+  loading: boolean;
+  error: string;
+  children: React.ReactNode;
+}) {
+  if (loading)
+    return (
+      <div className="state">
+        <Loader2 className="spin" />
+        正在读取服务器数据
+      </div>
+    );
+  if (error)
+    return (
+      <div className="state error">
+        <CircleAlert />
+        {error}
+      </div>
+    );
+  return <>{children}</>;
+}
+
+function DashboardView({
+  startExam,
+  notify,
+}: {
+  startExam: (value: { examId: string; attemptId: string }) => void;
+  notify: (text: string, type?: "ok" | "error") => void;
+}) {
+  const { data, error, loading } = useLoad<Dashboard>(api.dashboard);
+  const resume = async () => {
+    if (!data?.latestExam) return;
+    try {
+      const attempt = data.latestExam.attempt_id
+        ? { id: data.latestExam.attempt_id }
+        : await api.startAttempt(data.latestExam.id, "exam");
+      startExam({ examId: data.latestExam.id, attemptId: attempt.id! });
+    } catch (reason) {
+      notify(
+        reason instanceof Error ? reason.message : "无法开始考试",
+        "error",
+      );
+    }
+  };
+  return (
+    <State loading={loading} error={error}>
+      <div className="dashboard-grid">
+        <section className="hero-card">
+          <div>
+            <span className="eyebrow">THIS WEEK</span>
+            <h2>{data?.week_words || 0} 个新词已进入训练计划</h2>
+            <p>
+              {data?.latestExam
+                ? `${data.latestExam.title} · 覆盖 ${data.latestExam.coverage_verified}/${data.latestExam.coverage_total}`
+                : "导入本周词汇后生成第一套综合考试。"}
+            </p>
           </div>
-          <div className="manage-tasks">
-            {project.tasks.map((task) => (
-              <div className="manage-task" key={task.id}>
-                <span className={`task-status ${task.status}`} />{" "}
-                <span>{task.name}</span>
-                <time>{formatShort(Number(task.totalSeconds || 0))}</time>
-                <button onClick={() => onEditTask(task)}>
-                  <Pencil size={13} />
-                </button>
-                <button
-                  title={task.status === "completed" ? t("task.reopen") : t("task.complete")}
-                  onClick={() =>
-                    onUpdate("task", task.id, {
-                      status:
-                        task.status === "completed" ? "open" : "completed",
-                    })
-                  }
-                >
-                  {task.status === "completed" ? (
-                    <RotateCcw size={13} />
-                  ) : (
-                    <Check size={13} />
-                  )}
-                </button>
-                <button
-                  title={t("common.archive")}
-                  onClick={() =>
-                    onUpdate("task", task.id, {
-                      status: task.status === "archived" ? "open" : "archived",
-                    })
-                  }
-                >
-                  <Archive size={13} />
-                </button>
-              </div>
-            ))}
+          {data?.latestExam && (
+            <button className="primary" onClick={resume}>
+              {data.latestExam.attempt_status === "in_progress"
+                ? "继续考试"
+                : "开始考试"}
+              <ChevronRight size={17} />
+            </button>
+          )}
+        </section>
+        <div className="metric-row">
+          <Metric
+            label="累计词汇"
+            value={data?.vocabulary_count || 0}
+            suffix="words"
+          />
+          <Metric
+            label="本周新增"
+            value={data?.week_words || 0}
+            suffix="words"
+          />
+          <Metric
+            label="累计考试"
+            value={data?.exam_count || 0}
+            suffix="exams"
+          />
+          <Metric label="待强化" value={data?.weak_count || 0} suffix="words" />
+        </div>
+        <section className="panel span-2">
+          <PanelTitle title="最近 8 周" subtitle="词汇输入与考试完成情况" />
+          <div className="week-bars">
+            {(data?.batches || [])
+              .slice()
+              .reverse()
+              .map((batch) => (
+                <div key={batch.id}>
+                  <div
+                    className="bar"
+                    style={{
+                      height: `${Math.max(12, Math.min(120, batch.item_count / 3))}px`,
+                    }}
+                  >
+                    <span>{batch.item_count}</span>
+                  </div>
+                  <small>{batch.label}</small>
+                </div>
+              ))}
+            {!data?.batches.length && <Empty text="还没有周次数据" />}
           </div>
         </section>
-      ))}
-    </div>
-  );
-}
-
-function EntriesView({ projects, refreshKey, onNew, onEdit, onDelete }: {
-  projects: Project[];
-  refreshKey: number;
-  onNew: () => void;
-  onEdit: (entry: Entry) => void;
-  onDelete: (entry: Entry) => void;
-}) {
-  const [from, setFrom] = useState("");
-  const [to, setTo] = useState("");
-  const [projectId, setProjectId] = useState("");
-  const [taskId, setTaskId] = useState("");
-  const [reason, setReason] = useState("");
-  const [state, setState] = useState("");
-  const [group, setGroup] = useState<"none" | "date" | "project" | "task">("date");
-  const [pageSize, setPageSize] = useState<50 | 100 | 200>(50);
-  const [page, setPage] = useState<import("./types").EntryPage | null>(null);
-  const [cursors, setCursors] = useState<(string | null)[]>([null]);
-  const [detail, setDetail] = useState<string | null>(null);
-  const [busy, setBusy] = useState(false);
-  const filters = useMemo(() => {
-    const params = new URLSearchParams({ pageSize: String(pageSize) });
-    if (from) params.set("from", beijingDayStart(from));
-    if (to) params.set("to", nextBeijingDayStart(to));
-    if (projectId) params.set("projectId", projectId);
-    if (taskId) params.set("taskId", taskId);
-    if (reason) params.set("reason", reason);
-    if (state) params.set("state", state);
-    return params;
-  }, [from, to, projectId, taskId, reason, state, pageSize]);
-  const loadPage = useCallback(async (cursor: string | null, snapshot?: string) => {
-    const params = new URLSearchParams(filters);
-    if (cursor) params.set("cursor", cursor);
-    if (snapshot) params.set("snapshot", snapshot);
-    setBusy(true);
-    try { setPage(await api.entries(`?${params}`)); } finally { setBusy(false); }
-  }, [filters]);
-  useEffect(() => { setCursors([null]); void loadPage(null); }, [loadPage, refreshKey]);
-  const availableTasks = projects.find((project) => project.id === projectId)?.tasks ?? projects.flatMap((project) => project.tasks);
-  const grouped = (page?.entries ?? []).reduce<Record<string, Entry[]>>((result, entry) => {
-    const key = group === "date" ? formatBeijing(entry.startedAt, { year: "numeric", month: "2-digit", day: "2-digit" }) : group === "project" ? entry.projectName : group === "task" ? entry.taskName : t("entries.all");
-    (result[key] ??= []).push(entry); return result;
-  }, {});
-  const exportCsv = async () => {
-    setBusy(true);
-    try {
-      const params = new URLSearchParams(filters); params.delete("pageSize");
-      const all = await api.allEntries(`?${params}`);
-      downloadCsv(
-        [t("entries.date"),t("entries.projectName"),t("entries.taskName"),t("entries.startTime"),t("entries.endTime"),t("entries.seconds"),t("entries.formatted"),t("entries.reason"),t("common.note")],
-        all.map((entry) => [beijingDate(entry.startedAt),entry.projectName,entry.taskName,formatBeijingCsv(entry.startedAt),entry.endedAt ? formatBeijingCsv(entry.endedAt) : "",String(duration(entry)),formatDuration(duration(entry)),entry.stopReason ?? "",entry.note ?? ""]),
-        `time-entry-${beijingDate()}.csv`,
-      );
-    } finally { setBusy(false); }
-  };
-  const currentPage = cursors.length;
-  return <div className="list-page">
-    <div className="page-actions">
-      <span>{page?.totalCount ?? 0} 条 · {formatDuration(page?.totalSeconds ?? 0)}</span>
-      <button disabled={busy} onClick={exportCsv}><Download size={14} />导出全部</button>
-      <button onClick={onNew}><Plus size={14} />{t("entries.add")}</button>
-    </div>
-    <div className="entry-filters">
-      <input type="date" aria-label={t("entries.startDate")} value={from} onChange={(event) => setFrom(event.target.value)} />
-      <input type="date" aria-label={t("entries.endDate")} value={to} onChange={(event) => setTo(event.target.value)} />
-      <select value={projectId} onChange={(event) => { setProjectId(event.target.value); setTaskId(""); }}><option value="">{t("entries.allProjects")}</option>{projects.map((project) => <option key={project.id} value={project.id}>{project.name}</option>)}</select>
-      <select value={taskId} onChange={(event) => setTaskId(event.target.value)}><option value="">{t("entries.allTasks")}</option>{availableTasks.map((task) => <option key={task.id} value={task.id}>{task.name}</option>)}</select>
-      <select value={reason} onChange={(event) => setReason(event.target.value)}><option value="">{t("entries.allReasons")}</option><option value="manual">{t("entries.manual")}</option><option value="switch">{t("entries.switch")}</option><option value="complete">{t("entries.complete")}</option><option value="adjustment">{t("entries.adjustment")}</option></select>
-      <select value={state} onChange={(event) => setState(event.target.value)}><option value="">{t("entries.allStates")}</option><option value="running">{t("entries.running")}</option><option value="ended">{t("entries.ended")}</option></select>
-      <select value={group} onChange={(event) => setGroup(event.target.value as typeof group)}><option value="date">{t("entries.byDate")}</option><option value="project">{t("entries.byProject")}</option><option value="task">{t("entries.byTask")}</option><option value="none">{t("entries.noGroup")}</option></select>
-      <select value={pageSize} onChange={(event) => setPageSize(Number(event.target.value) as 50 | 100 | 200)}><option value="50">每页 50 条</option><option value="100">每页 100 条</option><option value="200">每页 200 条</option></select>
-    </div>
-    <div className="entry-list">
-      {busy && !page ? <div className="loading-state">正在加载…</div> : Object.entries(grouped).map(([label, items]) => <section className="entry-group" key={label}>
-        <h3>{label}<span>{formatDuration(items.reduce((sum, item) => sum + duration(item), 0))}</span></h3>
-        {items.map((entry) => <article className="entry-row" key={entry.id} onClick={() => setDetail(detail === entry.id ? null : entry.id)}>
-          <span className="entry-color" style={{ background: entry.color }} />
-          <div className="entry-main"><strong>{entry.taskName}</strong><span>{entry.projectName} · {formatBeijing(entry.startedAt, { month: "short", day: "numeric" })}</span></div>
-          <div className="entry-time"><strong>{formatDuration(duration(entry))}</strong><span>{timeRange(entry)}</span></div>
-          {entry.endedAt && <div className="entry-actions"><button aria-label="编辑工时" onClick={(event) => { event.stopPropagation(); onEdit(entry); }}><Pencil size={13} /></button><button aria-label="删除工时" onClick={(event) => { event.stopPropagation(); onDelete(entry); }}><Trash2 size={13} /></button></div>}
-          {detail === entry.id && <div className="entry-detail"><span>开始：{formatBeijingCsv(entry.startedAt)}</span><span>结束：{entry.endedAt ? formatBeijingCsv(entry.endedAt) : "进行中"}</span><span>原因：{entry.stopReason ?? "—"}</span><span>备注：{entry.note || "—"}</span></div>}
-        </article>)}
-      </section>)}
-    </div>
-    <div className="pagination"><button disabled={currentPage === 1 || busy} onClick={() => { const next = cursors.slice(0, -1); setCursors(next); void loadPage(next[next.length - 1] ?? null, page?.snapshotAt); }}>上一页</button><span>第 {currentPage} 页</span><button disabled={!page?.nextCursor || busy} onClick={() => { const next = [...cursors, page!.nextCursor]; setCursors(next); void loadPage(page!.nextCursor, page!.snapshotAt); }}>下一页</button></div>
-  </div>;
-}
-
-function Reports() {
-  const [range, setRange] = useState<"day" | "week" | "month" | "custom">(
-    "week",
-  );
-  const [customFrom, setCustomFrom] = useState(
-    shiftBeijingDate(beijingDate(), -6),
-  );
-  const [customTo, setCustomTo] = useState(beijingDate());
-  const [report, setReport] = useState<ReportData | null>(null);
-  const [selectedProject, setSelectedProject] = useState("");
-  const dates = reportDateBounds(range, customFrom, customTo);
-  useEffect(() => {
-    const params = new URLSearchParams({ fromDate: dates.from, toDate: dates.to });
-    if (selectedProject) params.set("projectId", selectedProject);
-    api.reports(params.toString()).then(setReport).catch(() => setReport(null));
-  }, [dates.from, dates.to, selectedProject]);
-  const maxDay = Math.max(1, ...(report?.daily.map((item) => item.seconds) ?? []));
-  const gradient = report?.projects.reduce<{ parts: string[]; cursor: number }>((acc, item) => { const next = acc.cursor + (report.totalSeconds ? item.seconds / report.totalSeconds * 100 : 0); acc.parts.push(`${item.color} ${acc.cursor}% ${next}%`); acc.cursor = next; return acc; }, { parts: [], cursor: 0 }).parts.join(",") ?? "var(--surface-2) 0 100%";
-  return (
-    <div className="reports-page">
-      <div className="range-tabs">
-        {(["day", "week", "month", "custom"] as const).map((item) => (
-          <button
-            className={range === item ? "active" : ""}
-            key={item}
-            onClick={() => setRange(item)}
-          >
-            {{ day: t("reports.day"), week: t("reports.week"), month: t("reports.month"), custom: t("reports.custom") }[item]}
-          </button>
-        ))}
+        <section className="panel">
+          <PanelTitle title="能力概览" subtitle="来自已提交考试" />
+          <div className="skills">
+            {[
+              "vocabulary",
+              "reading",
+              "listening",
+              "translation",
+              "speaking",
+              "writing",
+            ].map((skill) => {
+              const score =
+                data?.skills.find((item) => item.section_type === skill)
+                  ?.score || 0;
+              return (
+                <div key={skill}>
+                  <span>{labelSkill(skill)}</span>
+                  <div>
+                    <i style={{ width: `${score}%` }} />
+                  </div>
+                  <strong>{score || "—"}</strong>
+                </div>
+              );
+            })}
+          </div>
+        </section>
+        <section className="panel span-3">
+          <PanelTitle title="历史批次" subtitle="每次导入都保留独立来源记录" />
+          <div className="batch-strip">
+            {data?.batches.map((batch) => (
+              <article key={batch.id}>
+                <span>{batch.week_start}</span>
+                <strong>{batch.label}</strong>
+                <p>
+                  {batch.item_count} 个词 ·{" "}
+                  {batch.exam_count ? "已组卷" : "待组卷"}
+                </p>
+              </article>
+            ))}
+            {!data?.batches.length && (
+              <Empty text="从“每周导入”开始建立学习档案" />
+            )}
+          </div>
+        </section>
       </div>
-      {range === "custom" && (
-        <div className="custom-range">
-          <input
-            type="date"
-            value={customFrom}
-            onChange={(event) => setCustomFrom(event.target.value)}
-          />
-          <span>{t("reports.to")}</span>
-          <input
-            type="date"
-            value={customTo}
-            onChange={(event) => setCustomTo(event.target.value)}
-          />
-        </div>
-      )}
-      <section className="report-total">
-        <span>{t("reports.total")}</span>
-        <strong>{formatDuration(report?.totalSeconds ?? 0)}</strong>
-      </section>
-      <section className="summary-grid">
-        <div><span>{t("reports.workDays")}</span><strong>{report?.workDays ?? 0}</strong></div><div><span>{t("reports.average")}</span><strong>{formatShort(report?.workDays ? (report.totalSeconds / report.workDays) : 0)}</strong></div><div><span>{t("reports.maximum")}</span><strong>{formatShort(report?.maxDaySeconds ?? 0)}</strong></div><div><span>{t("reports.counts")}</span><strong>{report?.projectCount ?? 0} / {report?.taskCount ?? 0}</strong></div>
-      </section>
-      <section className="report-section"><h2>{t("reports.trend")}</h2><div className="trend-chart">{report?.daily.map((item) => <div key={item.date} title={`${item.date} · ${formatDuration(item.seconds)}`}><i style={{ height: `${Math.max(3, item.seconds / maxDay * 100)}%` }} /><span>{item.date.slice(5)}</span></div>)}</div></section>
-      <section className="report-section">
-        <h2>{t("reports.distribution")}{selectedProject && <button onClick={() => setSelectedProject("")}>{t("reports.all")}</button>}</h2>
-        {report?.projects.length ? (<div className="project-distribution"><div className="donut" style={{ background: `conic-gradient(${gradient})` }}><span>{report.projects.length}</span></div><div>
-          {report.projects.map((project) => (
-            <button className="distribution" key={project.id} onClick={() => setSelectedProject(project.id)}>
-              <div>
-                <span
-                  className="color-dot"
-                  style={{ background: project.color }}
-                />
-                <strong>{project.name}</strong>
-                <time>{formatShort(project.seconds)} · {Math.round(project.seconds / report.totalSeconds * 100)}%</time>
-              </div>
-            </button>
-          ))}</div></div>
-        ) : (
-          <div className="compact-empty">{t("reports.empty")}</div>
-        )}
-      </section>
-      <section className="report-section"><h2>{t("reports.ranking")}</h2><div className="ranking">{report?.tasks.slice(0, 12).map((task, index) => <div key={task.id}><b>{index + 1}</b><span><strong>{task.name}</strong><small>{task.project_name}</small></span><time>{formatShort(task.seconds)}</time></div>)}</div></section>
-    </div>
+    </State>
   );
 }
 
-function SettingsView({
-  theme,
-  setTheme,
-  onSaved,
+function Metric({
+  label,
+  value,
+  suffix,
 }: {
-  theme: string;
-  setTheme: (theme: "light" | "dark") => void;
-  onSaved: () => Promise<void>;
+  label: string;
+  value: number;
+  suffix: string;
 }) {
-  const [autostart, setAutostart] = useState(false);
-  const [connection, setConnection] = useState<{ configured: boolean; apiBase?: string } | null>(null);
-  const [device, setDevice] = useState<import("./types").DeviceInfo | null>(null);
-  const [apiOnline, setApiOnline] = useState<boolean | null>(null);
-  const [apiBase, setApiBase] = useState("https://gridworks.cn/time-entry-api");
-  const [token, setToken] = useState("");
-  const [resetStatus, setResetStatus] = useState<import("./types").ResetDeviceAuthResult | null>(null);
-  const reconnect = async () => { try { setDevice(await api.device()); setApiOnline(true); } catch { setApiOnline(false); } };
-  useEffect(() => { if (!("__TAURI_INTERNALS__" in window)) return; Promise.all([import("@tauri-apps/plugin-autostart").then((item) => item.isEnabled()), api.connectionInfo()]).then(async ([enabled, info]) => { setAutostart(enabled); setConnection(info); if (info.apiBase) setApiBase(info.apiBase); if (info.configured) await reconnect(); }).catch(() => setApiOnline(false)); }, []);
-  const toggleAutostart = async () => { const plugin = await import("@tauri-apps/plugin-autostart"); if (autostart) await plugin.disable(); else await plugin.enable(); setAutostart(!autostart); };
   return (
-    <div className="settings-view">
-      <section>
-        <label>{t("settings.appearance")}</label>
-        <div className="theme-picker">
-          <button
-            className={theme === "light" ? "active" : ""}
-            onClick={() => setTheme("light")}
-          >
-            {t("settings.light")}
-          </button>
-          <button
-            className={theme === "dark" ? "active" : ""}
-            onClick={() => setTheme("dark")}
-          >
-            {t("settings.dark")}
-          </button>
-        </div>
-      </section>
-      <section><label>业务时区</label><span>{t("settings.timezoneFixed")}</span></section>
-      <section><label>{t("settings.autostart")}</label><button className="plain-button" onClick={toggleAutostart}>{autostart ? t("settings.enabled") : t("settings.disabled")}</button></section>
-      {"__TAURI_INTERNALS__" in window && <section className="connection-settings">
-        <label>{t("settings.connection")}</label>
-        <span>{connection?.configured ? `${t("settings.connected")} · ${device?.label ?? "当前 Mac"}` : t("settings.notConnected")}</span>
-        <span>{apiOnline === true ? t("settings.apiOnline") : apiOnline === false ? t("settings.apiOffline") : connection?.configured ? "正在检查 API…" : "等待重新配对"}</span>
-        {resetStatus && <div className="reset-status"><span>本地清除：{resetStatus.localCleared ? "成功" : "失败"}</span><span>服务端撤销：{resetStatus.serverRevoked ? "成功" : "失败"}</span><small>{resetStatus.message}</small></div>}
-        {connection?.configured ? <div className="connection-actions">
-          <button className="plain-button" onClick={reconnect}>{t("settings.reconnect")}</button>
-          <button className="danger-button" onClick={async () => {
-            if (!confirm("将尝试撤销服务端令牌，并清除本地 Keychain 令牌。即使网络异常，本地清除仍会继续。确定重置？")) return;
-            const result = await api.resetDeviceAuth();
-            setResetStatus(result);
-            if (result.localCleared) { setConnection({ configured: false }); setDevice(null); setApiOnline(null); }
-          }}>{t("settings.reset")}</button>
-        </div> : <>
-          <input value={apiBase} onChange={(event) => setApiBase(event.target.value)} placeholder={t("settings.api")} />
-          <input type="password" value={token} onChange={(event) => setToken(event.target.value)} placeholder={t("settings.token")} />
-          <button className="plain-button" onClick={async () => { const info = await api.configureConnection(apiBase, token); setConnection(info); setToken(""); setResetStatus(null); await reconnect(); await onSaved(); }}>{t("settings.connect")}</button>
-        </>}
-      </section>}
-      <section>
-        <label>{t("settings.shortcuts")}</label>
-        <span>{t("settings.shortcutText")}</span>
-      </section>
+    <article className="metric">
+      <span>{label}</span>
+      <strong>{value.toLocaleString()}</strong>
+      <small>{suffix}</small>
+    </article>
+  );
+}
+function PanelTitle({ title, subtitle }: { title: string; subtitle: string }) {
+  return (
+    <div className="panel-title">
+      <div>
+        <h3>{title}</h3>
+        <p>{subtitle}</p>
+      </div>
     </div>
   );
 }
+function Empty({ text }: { text: string }) {
+  return (
+    <div className="empty">
+      <FlaskConical size={23} />
+      <span>{text}</span>
+    </div>
+  );
+}
+function labelSkill(value: string) {
+  return (
+    (
+      {
+        vocabulary: "词汇",
+        reading: "阅读",
+        listening: "听力",
+        translation: "翻译",
+        speaking: "口语",
+        writing: "写作",
+      } as Record<string, string>
+    )[value] || value
+  );
+}
 
-function EditorModal({
-  modal,
-  projects,
-  close,
-  save,
+function ImportView({
+  notify,
 }: {
-  modal: NonNullable<Modal>;
-  projects: Project[];
-  close: () => void;
-  save: (body: Record<string, unknown>) => Promise<void>;
+  notify: (text: string, type?: "ok" | "error") => void;
 }) {
-  const isProject = modal.type === "project",
-    isTask = modal.type === "task",
-    editing = isProject ? modal.project : isTask ? modal.task : modal.entry;
-  const [name, setName] = useState(
-    isProject
-      ? (modal.project?.name ?? "")
-      : isTask
-        ? (modal.task?.name ?? "")
-        : "",
-  );
-  const [description, setDescription] = useState(
-    isProject
-      ? (modal.project?.description ?? "")
-      : isTask
-        ? (modal.task?.description ?? "")
-        : (modal.entry?.note ?? ""),
-  );
-  const [projectId, setProjectId] = useState(
-    isTask
-      ? (modal.projectId ??
-          projects.find((project) => project.status === "active")?.id ??
-          "")
-      : modal.type === "entry"
-        ? (modal.entry?.projectId ??
-          projects.find((project) => project.status === "active")?.id ??
-          "")
-        : "",
-  );
-  const tasks =
-    projects
-      .find((project) => project.id === projectId)
-      ?.tasks.filter((task) => task.status !== "archived") ?? [];
-  const [taskId, setTaskId] = useState(
-    modal.type === "entry" ? (modal.entry?.taskId ?? tasks[0]?.id ?? "") : "",
-  );
-  const [color, setColor] = useState(
-    isProject ? (modal.project?.color ?? "#5e5ce6") : "#5e5ce6",
-  );
-  const [startedAt, setStartedAt] = useState(
-    modal.type === "entry"
-      ? beijingDateTimeInput(
-          modal.entry?.startedAt
-            ? new Date(modal.entry.startedAt)
-            : new Date(Date.now() - 3600_000),
-        )
-      : "",
-  );
-  const [endedAt, setEndedAt] = useState(
-    modal.type === "entry"
-      ? beijingDateTimeInput(
-          modal.entry?.endedAt ? new Date(modal.entry.endedAt) : new Date(),
-        )
-      : "",
-  );
+  const [type, setType] = useState<"xlsx" | "csv" | "paste">("xlsx");
+  const [paste, setPaste] = useState("");
+  const [file, setFile] = useState<File | null>(null);
+  const [preview, setPreview] = useState<{
+    rows: ImportRow[];
+    total: number;
+    warnings: number;
+    boldCount: number;
+  } | null>(null);
   const [busy, setBusy] = useState(false);
-  useEffect(() => {
-    if (modal.type === "entry" && !modal.entry) setTaskId(tasks[0]?.id ?? "");
-  }, [projectId]);
-  const submit = async (start = false) => {
+  const [lastBatchId, setLastBatchId] = useState<string | null>(null);
+  const [analysisBusy, setAnalysisBusy] = useState(false);
+  const [label, setLabel] = useState(isoWeekLabel());
+  const [weekStart, setWeekStart] = useState(shanghaiDate());
+  const runPreview = async () => {
     setBusy(true);
     try {
-      if (isProject) await save({ name, description, color });
-      else if (isTask) await save({ name, description, projectId, start });
-      else
-        await save({
-          taskId,
-          startedAt: parseBeijingDateTime(startedAt).toISOString(),
-          endedAt: parseBeijingDateTime(endedAt).toISOString(),
-          note: description,
-          revision: modal.entry?.revision,
-        });
+      const content =
+        type === "paste"
+          ? paste
+          : file
+            ? type === "xlsx"
+              ? await fileToBase64(file)
+              : await file.text()
+            : "";
+      setPreview(await api.preview({ type, content, name: file?.name }));
+    } catch (reason) {
+      notify(reason instanceof Error ? reason.message : "预览失败", "error");
     } finally {
       setBusy(false);
     }
   };
-  const title = modal.type === "project"
-    ? t(editing ? "editor.editProject" : "editor.newProject")
-    : modal.type === "task"
-      ? t(editing ? "editor.editTask" : "editor.newTask")
-      : t(editing ? "editor.editEntry" : "editor.addEntry");
+  const confirm = async () => {
+    if (!preview) return;
+    setBusy(true);
+    try {
+      const batch = await api.confirmImport({
+        label,
+        weekStart,
+        sourceType: type,
+        sourceName: file?.name,
+        rows: preview.rows,
+      });
+      setLastBatchId(batch.id);
+      notify(`已导入 ${preview.total} 个词条`);
+      setPreview(null);
+      setPaste("");
+      setFile(null);
+    } catch (reason) {
+      notify(reason instanceof Error ? reason.message : "导入失败", "error");
+    } finally {
+      setBusy(false);
+    }
+  };
+  const analyze = async () => {
+    if (!lastBatchId) return;
+    setAnalysisBusy(true);
+    try {
+      const result = await api.analyzeBatch(lastBatchId);
+      notify(
+        `AI 已分析 ${result.analyzed} 个词，发现 ${result.warnings} 条需确认项`,
+      );
+    } catch (reason) {
+      notify(
+        reason instanceof Error ? reason.message : "AI 词汇分析失败",
+        "error",
+      );
+    } finally {
+      setAnalysisBusy(false);
+    }
+  };
   return (
-    <div
-      className="modal-backdrop"
-      onMouseDown={(event) => event.target === event.currentTarget && close()}
-    >
-      <div className="sheet">
-        <div className="sheet-title">
-          <h2>{title}</h2>
-          <button onClick={close}>
-            <X size={17} />
-          </button>
+    <div className="stack">
+      <section className="panel import-panel">
+        <PanelTitle
+          title="创建 Vocabulary Batch"
+          subtitle="支持墨墨导出文件、现有双 Sheet Excel 和直接粘贴"
+        />
+        <div className="tabs">
+          {(["xlsx", "csv", "paste"] as const).map((item) => (
+            <button
+              className={type === item ? "active" : ""}
+              onClick={() => {
+                setType(item);
+                setPreview(null);
+              }}
+              key={item}
+            >
+              {item === "xlsx"
+                ? "Excel 文件"
+                : item === "csv"
+                  ? "CSV 文件"
+                  : "粘贴列表"}
+            </button>
+          ))}
         </div>
-        {(isProject || isTask) && (
-          <label className="form-field">
-            <span>{t("common.name")}</span>
+        <div className="import-meta">
+          <label>
+            批次名称
+            <input value={label} onChange={(e) => setLabel(e.target.value)} />
+          </label>
+          <label>
+            周开始日期
             <input
-              autoFocus
-              value={name}
-              onChange={(event) => setName(event.target.value)}
-              placeholder={isProject ? t("editor.projectName") : t("editor.taskName")}
+              type="date"
+              value={weekStart}
+              onChange={(e) => setWeekStart(e.target.value)}
+            />
+          </label>
+        </div>
+        {type === "paste" ? (
+          <textarea
+            className="paste-area"
+            value={paste}
+            onChange={(e) => setPaste(e.target.value)}
+            placeholder={"每行一个单词，可用 Tab 或逗号分隔释义\nexample\t例子"}
+          />
+        ) : (
+          <label className="dropzone">
+            <Upload />
+            <strong>
+              {file ? file.name : `选择 ${type.toUpperCase()} 文件`}
+            </strong>
+            <span>
+              {type === "xlsx"
+                ? "自动识别“默写回顾”和“答案对照”，保留加粗标记"
+                : "自动识别英文和释义列名"}
+            </span>
+            <input
+              type="file"
+              accept={type === "xlsx" ? ".xlsx,.xls" : ".csv,text/csv"}
+              onChange={(e) => setFile(e.target.files?.[0] || null)}
             />
           </label>
         )}
-        {(isTask || modal.type === "entry") && !editing && (
-          <label className="form-field">
-            <span>{t("common.project")}</span>
-            <select
-              value={projectId}
-              onChange={(event) => setProjectId(event.target.value)}
-            >
-              {projects
-                .filter((project) => project.status === "active")
-                .map((project) => (
-                  <option key={project.id} value={project.id}>
-                    {project.name}
-                  </option>
-                ))}
-            </select>
-          </label>
-        )}
-        {modal.type === "entry" && !editing && (
-          <label className="form-field">
-            <span>{t("common.task")}</span>
-            <select
-              value={taskId}
-              onChange={(event) => setTaskId(event.target.value)}
-            >
-              {tasks.map((task) => (
-                <option key={task.id} value={task.id}>
-                  {task.name}
-                </option>
-              ))}
-            </select>
-          </label>
-        )}
-        {modal.type === "entry" && (
-          <div className="time-fields">
-            <label className="form-field">
-              <span>{t("common.start")}</span>
-              <input
-                type="datetime-local"
-                value={startedAt}
-                onChange={(event) => setStartedAt(event.target.value)}
-              />
-            </label>
-            <label className="form-field">
-              <span>{t("common.end")}</span>
-              <input
-                type="datetime-local"
-                value={endedAt}
-                onChange={(event) => setEndedAt(event.target.value)}
-              />
-            </label>
-          </div>
-        )}
-        <label className="form-field">
-          <span>{modal.type === "entry" ? t("common.note") : t("common.description")}</span>
-          <textarea
-            value={description}
-            onChange={(event) => setDescription(event.target.value)}
-          />
-        </label>
-        {isProject && (
-          <div className="color-picker">
-            {[
-              "#5e5ce6",
-              "#007aff",
-              "#34c759",
-              "#ff9500",
-              "#ff2d55",
-              "#8e8e93",
-            ].map((item) => (
-              <button
-                key={item}
-                className={color === item ? "active" : ""}
-                style={{ background: item }}
-                onClick={() => setColor(item)}
-              />
-            ))}
-          </div>
-        )}
-        <div className="sheet-actions">
-          <button className="plain-button" onClick={close}>
-            {t("common.cancel")}
-          </button>
-          {isTask && !editing && (
-            <button
-              className="plain-button"
-              disabled={busy || !name || !projectId}
-              onClick={() => submit(false)}
-            >
-              {t("common.save")}
+        <button
+          className="primary"
+          disabled={busy || (type === "paste" ? !paste.trim() : !file)}
+          onClick={runPreview}
+        >
+          {busy ? <Loader2 className="spin" /> : <Search />}导入前预览
+        </button>
+      </section>
+      {preview && (
+        <section className="panel">
+          <div className="preview-head">
+            <div>
+              <h3>导入预览</h3>
+              <p>
+                {preview.total} 条 · {preview.warnings} 条需确认 ·{" "}
+                {preview.boldCount} 条原始加粗
+              </p>
+            </div>
+            <button className="primary" disabled={busy} onClick={confirm}>
+              确认写入服务器
             </button>
-          )}
+          </div>
+          <div className="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>#</th>
+                  <th>原始单词</th>
+                  <th>原始释义</th>
+                  <th>来源</th>
+                  <th>质量检查</th>
+                  <th></th>
+                </tr>
+              </thead>
+              <tbody>
+                {preview.rows.slice(0, 100).map((row, index) => (
+                  <tr key={`${row.word}-${index}`}>
+                    <td>{row.sequence}</td>
+                    <td>
+                      <input
+                        value={row.word}
+                        onChange={(e) =>
+                          setPreview({
+                            ...preview,
+                            rows: preview.rows.map((item, i) =>
+                              i === index
+                                ? { ...item, word: e.target.value }
+                                : item,
+                            ),
+                          })
+                        }
+                      />
+                    </td>
+                    <td>
+                      <input
+                        value={row.meaning}
+                        onChange={(e) =>
+                          setPreview({
+                            ...preview,
+                            rows: preview.rows.map((item, i) =>
+                              i === index
+                                ? { ...item, meaning: e.target.value }
+                                : item,
+                            ),
+                          })
+                        }
+                      />
+                    </td>
+                    <td>
+                      {row.wasBold ? (
+                        <span className="badge amber">原始加粗</span>
+                      ) : (
+                        "—"
+                      )}
+                    </td>
+                    <td>
+                      {row.validationStatus === "warning" ? (
+                        <span className="warning">{row.validationReason}</span>
+                      ) : (
+                        <span className="good">通过</span>
+                      )}
+                    </td>
+                    <td>
+                      <button
+                        className="icon"
+                        onClick={() =>
+                          setPreview({
+                            ...preview,
+                            total: preview.total - 1,
+                            rows: preview.rows.filter((_, i) => i !== index),
+                          })
+                        }
+                      >
+                        <X size={15} />
+                      </button>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+            {preview.rows.length > 100 && (
+              <p className="table-note">
+                预览前 100 条，确认时将导入全部 {preview.rows.length} 条。
+              </p>
+            )}
+          </div>
+        </section>
+      )}
+      {lastBatchId && !preview && (
+        <section className="panel analysis-cta">
+          <div>
+            <h3>批次已安全写入</h3>
+            <p>
+              原始单词与释义已保留。你可以让 AI
+              补充词性、音标、主题和质量建议；AI 不会直接覆盖原始内容。
+            </p>
+          </div>
+          <button className="primary" disabled={analysisBusy} onClick={analyze}>
+            {analysisBusy ? <Loader2 className="spin" /> : <Brain />}AI
+            分析这个批次
+          </button>
+        </section>
+      )}
+    </div>
+  );
+}
+
+function VocabularyView() {
+  const [search, setSearch] = useState("");
+  const { data, error, loading } = useLoad(
+    () => api.vocabulary(search),
+    [search],
+  );
+  return (
+    <State loading={loading} error={error}>
+      <section className="panel">
+        <div className="toolbar">
+          <div className="search">
+            <Search />
+            <input
+              placeholder="搜索单词或中文释义"
+              value={search}
+              onChange={(e) => setSearch(e.target.value)}
+            />
+          </div>
+          <span>{data?.total || 0} 个标准词条</span>
+        </div>
+        <div className="vocab-grid">
+          {data?.items.map((word) => (
+            <article className="word-card" key={word.id}>
+              <div>
+                <span
+                  className={`mastery ${word.mastery_status.toLowerCase()}`}
+                >
+                  {word.mastery_status}
+                </span>
+                <strong>{word.canonical_word}</strong>
+                <p>{word.core_meaning || "暂无释义"}</p>
+              </div>
+              <div className="word-meta">
+                <span>{word.difficulty}</span>
+                <span>出现 {word.occurrence_count} 次</span>
+                <span>{word.batches?.join(" · ")}</span>
+              </div>
+            </article>
+          ))}
+          {!data?.items.length && <Empty text="没有匹配的词汇" />}
+        </div>
+      </section>
+    </State>
+  );
+}
+
+function ExamCenter({
+  startExam,
+  reviewAttempt,
+  notify,
+}: {
+  startExam: (value: { examId: string; attemptId: string }) => void;
+  reviewAttempt: (attemptId: string) => void;
+  notify: (text: string, type?: "ok" | "error") => void;
+}) {
+  const exams = useLoad<Exam[]>(api.exams);
+  const batches = useLoad<Batch[]>(api.batches);
+  const [batchId, setBatchId] = useState("");
+  const [title, setTitle] = useState("本周综合英语能力考试");
+  const [busy, setBusy] = useState(false);
+  const generate = async () => {
+    setBusy(true);
+    try {
+      await api.generateExam(batchId, title);
+      notify("考试生成完成，覆盖率已验证为 100%");
+      await exams.reload();
+    } catch (reason) {
+      notify(reason instanceof Error ? reason.message : "生成失败", "error");
+    } finally {
+      setBusy(false);
+    }
+  };
+  const enter = async (exam: Exam, mode: "exam" | "practice") => {
+    try {
+      const attempt =
+        exam.attempt_id && exam.attempt_status === "in_progress"
+          ? { id: exam.attempt_id }
+          : await api.startAttempt(exam.id, mode);
+      startExam({ examId: exam.id, attemptId: attempt.id! });
+    } catch (reason) {
+      notify(
+        reason instanceof Error ? reason.message : "无法开始考试",
+        "error",
+      );
+    }
+  };
+  return (
+    <div className="stack">
+      <section className="panel generator">
+        <div>
+          <span className="eyebrow">AI EXAM GENERATOR</span>
+          <h2>从词汇批次生成完整综合考试</h2>
+          <p>
+            生成前执行质量检查和覆盖映射；只有每个有效词均已关联题目时才能发布。
+          </p>
+        </div>
+        <div className="generator-form">
+          <select value={batchId} onChange={(e) => setBatchId(e.target.value)}>
+            <option value="">选择词汇批次</option>
+            {batches.data?.map((batch) => (
+              <option value={batch.id} key={batch.id}>
+                {batch.label} · {batch.item_count} 词
+              </option>
+            ))}
+          </select>
+          <input value={title} onChange={(e) => setTitle(e.target.value)} />
           <button
-            className="accent-button"
-            disabled={
-              busy ||
-              (modal.type !== "entry" && !name) ||
-              (modal.type === "entry" && (!taskId || !startedAt || !endedAt))
-            }
-            onClick={() => submit(isTask && !editing)}
+            className="primary"
+            disabled={!batchId || busy}
+            onClick={generate}
           >
-            {isTask && !editing ? t("editor.saveStart") : t("common.save")}
+            {busy ? <Loader2 className="spin" /> : <Sparkles />}生成考试
           </button>
         </div>
+      </section>
+      <State loading={exams.loading} error={exams.error}>
+        <section className="exam-list">
+          {exams.data?.map((exam) => (
+            <article key={exam.id}>
+              <div className="exam-icon">
+                <BookOpen />
+              </div>
+              <div className="exam-info">
+                <div>
+                  <span className="badge">{exam.batch_label}</span>
+                  <span className={`badge ${exam.status}`}>{exam.status}</span>
+                </div>
+                <h3>{exam.title}</h3>
+                <p>
+                  词汇覆盖 {exam.coverage_verified}/{exam.coverage_total} ·{" "}
+                  {exam.coverage_total &&
+                  exam.coverage_verified === exam.coverage_total
+                    ? "已验证 100%"
+                    : "尚未完成"}
+                </p>
+              </div>
+              {exam.score != null && (
+                <div className="exam-score">
+                  <strong>
+                    {Math.round(
+                      (100 * Number(exam.score)) /
+                        Math.max(1, Number(exam.max_score)),
+                    )}
+                  </strong>
+                  <span>得分</span>
+                </div>
+              )}
+              <div className="exam-actions">
+                {exam.attempt_id && exam.attempt_status === "scored" && (
+                  <button onClick={() => reviewAttempt(exam.attempt_id!)}>
+                    查看解析
+                  </button>
+                )}
+                <button onClick={() => enter(exam, "practice")}>
+                  练习模式
+                </button>
+                <button className="primary" onClick={() => enter(exam, "exam")}>
+                  {exam.attempt_status === "in_progress" ? "继续" : "考试模式"}
+                </button>
+              </div>
+            </article>
+          ))}
+          {!exams.data?.length && (
+            <Empty text="尚未生成考试；未配置 AI 时系统会明确提示，不会创建伪考试" />
+          )}
+        </section>
+      </State>
+    </div>
+  );
+}
+
+function ReviewPanel({
+  attemptId,
+  close,
+  notify,
+}: {
+  attemptId: string;
+  close: () => void;
+  notify: (text: string, type?: "ok" | "error") => void;
+}) {
+  const state = useLoad(() => api.results(attemptId), [attemptId]);
+  const feedback = useLoad(() => api.feedback(attemptId), [attemptId]);
+  const [evaluating, setEvaluating] = useState(false);
+  const evaluate = async () => {
+    setEvaluating(true);
+    try {
+      await api.evaluate(attemptId);
+      await Promise.all([state.reload(), feedback.reload()]);
+      notify("AI 主观题批改与学习建议已保存");
+    } catch (reason) {
+      notify(reason instanceof Error ? reason.message : "AI 批改失败", "error");
+    } finally {
+      setEvaluating(false);
+    }
+  };
+  const report = feedback.data?.find(
+    (item) => item.feedback_type === "learning_report",
+  )?.content as
+    | {
+        summary?: string;
+        strengths?: string[];
+        weaknesses?: string[];
+        nextSteps?: string[];
+        priorityWords?: string[];
+      }
+    | undefined;
+  return (
+    <div className="review-shell">
+      <header className="review-header">
+        <button className="icon" onClick={close}>
+          <ChevronLeft />
+        </button>
+        <div>
+          <span className="eyebrow">EXAM REVIEW</span>
+          <h1>考试结果与逐题解析</h1>
+        </div>
+        {state.data && (
+          <div className="review-score">
+            <strong>{Number(state.data.attempt.score || 0)}</strong>
+            <span>/ {Number(state.data.attempt.max_score || 0)} 客观题分</span>
+          </div>
+        )}
+        <button className="primary" disabled={evaluating} onClick={evaluate}>
+          {evaluating ? <Loader2 className="spin" /> : <Sparkles />}
+          AI 批改主观题
+        </button>
+      </header>
+      <State loading={state.loading} error={state.error}>
+        <main className="review-list">
+          {report && (
+            <section className="review-report">
+              <span className="eyebrow">PERSONALIZED REVIEW</span>
+              <h2>本次学习建议</h2>
+              <p>{report.summary}</p>
+              <div>
+                <article>
+                  <strong>优势</strong>
+                  <ul>
+                    {report.strengths?.map((item) => (
+                      <li key={item}>{item}</li>
+                    ))}
+                  </ul>
+                </article>
+                <article>
+                  <strong>薄弱点</strong>
+                  <ul>
+                    {report.weaknesses?.map((item) => (
+                      <li key={item}>{item}</li>
+                    ))}
+                  </ul>
+                </article>
+                <article>
+                  <strong>下一步</strong>
+                  <ul>
+                    {report.nextSteps?.map((item) => (
+                      <li key={item}>{item}</li>
+                    ))}
+                  </ul>
+                </article>
+              </div>
+              {report.priorityWords?.length ? (
+                <p>优先复习：{report.priorityWords.join(" · ")}</p>
+              ) : null}
+            </section>
+          )}
+          {state.data?.items.map((item, index) => (
+            <article
+              className={`review-item ${item.is_correct === true ? "correct" : item.is_correct === false ? "incorrect" : "subjective"}`}
+              key={item.id}
+            >
+              <div className="review-number">{index + 1}</div>
+              <div>
+                <div className="review-meta">
+                  <span>{item.section_title}</span>
+                  <span>{item.points} 分</span>
+                  {item.is_correct == null ? (
+                    <span className="badge amber">待 AI / 人工批改</span>
+                  ) : item.is_correct ? (
+                    <span className="good">回答正确</span>
+                  ) : (
+                    <span className="warning">回答错误</span>
+                  )}
+                </div>
+                <h3>{item.prompt}</h3>
+                <dl>
+                  <div>
+                    <dt>你的答案</dt>
+                    <dd>{formatAnswer(item.user_answer) || "未作答"}</dd>
+                  </div>
+                  {item.correct_answer != null && (
+                    <div>
+                      <dt>参考答案</dt>
+                      <dd>{formatAnswer(item.correct_answer)}</dd>
+                    </div>
+                  )}
+                  {item.explanation && (
+                    <div>
+                      <dt>解析</dt>
+                      <dd>{item.explanation}</dd>
+                    </div>
+                  )}
+                </dl>
+              </div>
+            </article>
+          ))}
+        </main>
+      </State>
+    </div>
+  );
+}
+
+function formatAnswer(value: unknown) {
+  if (value == null) return "";
+  if (typeof value === "string") return value;
+  try {
+    return JSON.stringify(value, null, 2);
+  } catch {
+    return String(value);
+  }
+}
+function formatClock(seconds: number) {
+  const hours = Math.floor(seconds / 3600);
+  const minutes = Math.floor((seconds % 3600) / 60);
+  const rest = seconds % 60;
+  return [hours, minutes, rest]
+    .map((value) => String(value).padStart(2, "0"))
+    .join(":");
+}
+function shanghaiDate() {
+  return new Intl.DateTimeFormat("en-CA", {
+    timeZone: "Asia/Shanghai",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+  }).format(new Date());
+}
+function isoWeekLabel() {
+  const today = new Date(`${shanghaiDate()}T00:00:00+08:00`);
+  const date = new Date(
+    Date.UTC(today.getUTCFullYear(), today.getUTCMonth(), today.getUTCDate()),
+  );
+  const day = date.getUTCDay() || 7;
+  date.setUTCDate(date.getUTCDate() + 4 - day);
+  const yearStart = new Date(Date.UTC(date.getUTCFullYear(), 0, 1));
+  const week = Math.ceil(
+    ((date.getTime() - yearStart.getTime()) / 86_400_000 + 1) / 7,
+  );
+  return `Week ${date.getUTCFullYear()}-${String(week).padStart(2, "0")}`;
+}
+
+function MistakesView() {
+  const state = useLoad<Analytics>(api.analytics);
+  return (
+    <State loading={state.loading} error={state.error}>
+      <section className="panel">
+        <PanelTitle
+          title="高频错误词汇"
+          subtitle="只统计服务器中真实提交且判定错误的答案"
+        />
+        <div className="mistake-list">
+          {state.data?.mistakes.map((item, index) => (
+            <article key={item.id}>
+              <span>{String(index + 1).padStart(2, "0")}</span>
+              <div>
+                <strong>{item.canonical_word}</strong>
+                <p>{item.core_meaning}</p>
+              </div>
+              <em>{item.wrong_count} 次错误</em>
+            </article>
+          ))}
+          {!state.data?.mistakes.length && <Empty text="还没有已提交的错题" />}
+        </div>
+      </section>
+    </State>
+  );
+}
+function AnalyticsView() {
+  const state = useLoad<Analytics>(api.analytics);
+  return (
+    <State loading={state.loading} error={state.error}>
+      <div className="analytics-grid">
+        <Metric
+          label="已完成考试"
+          value={state.data?.summary.attempts || 0}
+          suffix="attempts"
+        />
+        <Metric
+          label="客观题正确率"
+          value={state.data?.summary.accuracy || 0}
+          suffix="percent"
+        />
+        <section className="panel span-2">
+          <PanelTitle title="成绩趋势" subtitle="按北京时间自然周聚合" />
+          <div className="trend">
+            {state.data?.trend.map((item) => (
+              <div key={item.week}>
+                <i style={{ height: `${Math.max(4, item.score)}%` }} />
+                <strong>{item.score}</strong>
+                <span>{item.week}</span>
+              </div>
+            ))}
+            {!state.data?.trend.length && (
+              <Empty text="完成第一套考试后显示趋势" />
+            )}
+          </div>
+        </section>
+        <section className="panel span-2">
+          <PanelTitle
+            title="词汇掌握分布"
+            subtitle="掌握状态不会因一次答对直接变为 Mastered"
+          />
+          <div className="mastery-list">
+            {state.data?.mastery.map((item) => (
+              <div key={item.mastery_status}>
+                <span
+                  className={`mastery ${item.mastery_status.toLowerCase()}`}
+                >
+                  {item.mastery_status}
+                </span>
+                <strong>{item.count}</strong>
+              </div>
+            ))}
+          </div>
+        </section>
+      </div>
+    </State>
+  );
+}
+
+function SettingsView() {
+  const state = useLoad(api.health);
+  const download = async (format: "csv" | "json") => {
+    const response = await fetch(`${api.base}/api/export/${format}`, {
+      headers: import.meta.env.VITE_PERSONAL_TOKEN
+        ? { "x-lingua-token": import.meta.env.VITE_PERSONAL_TOKEN }
+        : {},
+    });
+    const blob = await response.blob();
+    const url = URL.createObjectURL(blob);
+    const anchor = document.createElement("a");
+    anchor.href = url;
+    anchor.download = `lingua-lab.${format}`;
+    anchor.click();
+    URL.revokeObjectURL(url);
+  };
+  return (
+    <State loading={state.loading} error={state.error}>
+      <div className="settings-grid">
+        <section className="panel setting">
+          <Brain />
+          <div>
+            <h3>AI 服务</h3>
+            <p>
+              {state.data?.aiConfigured
+                ? "已配置，可进行组卷和主观题评估"
+                : "尚未配置；系统不会伪造 AI 结果"}
+            </p>
+          </div>
+          <span
+            className={`status-dot ${state.data?.aiConfigured ? "online" : "offline"}`}
+          />
+        </section>
+        <section className="panel setting">
+          <FlaskConical />
+          <div>
+            <h3>API 与数据库</h3>
+            <p>连接正常 · 数据写入 PostgreSQL</p>
+          </div>
+          <span className="status-dot online" />
+        </section>
+        <section className="panel export">
+          <div>
+            <h3>学习数据导出</h3>
+            <p>导出词汇来源、验证状态和掌握状态，供后续分析。</p>
+          </div>
+          <button onClick={() => download("csv")}>
+            <Download />
+            CSV
+          </button>
+          <button onClick={() => download("json")}>
+            <Download />
+            JSON
+          </button>
+        </section>
+        <section className="panel disclosure">
+          <h3>隐私与能力边界</h3>
+          <ul>
+            <li>AI Key 仅在服务端环境变量中保存。</li>
+            <li>
+              口语录音保存到服务端 DATA_DIR；未配置可靠
+              STT/发音评估时不生成虚假分数。
+            </li>
+            <li>听力默认使用浏览器语音合成，并在考试中明确标记来源。</li>
+            <li>所有业务时间按 Asia/Shanghai 展示，数据库使用 timestamptz。</li>
+          </ul>
+        </section>
+      </div>
+    </State>
+  );
+}
+
+function ExamRunner({
+  examId,
+  attemptId,
+  close,
+  notify,
+}: {
+  examId: string;
+  attemptId: string;
+  close: () => void;
+  notify: (text: string, type?: "ok" | "error") => void;
+}) {
+  const examState = useLoad<ExamDetail>(() => api.exam(examId), [examId]);
+  const attemptState = useLoad(() => api.attempt(attemptId), [attemptId]);
+  const [index, setIndex] = useState(0);
+  const [answers, setAnswers] = useState<Record<string, unknown>>({});
+  const [marked, setMarked] = useState<Set<string>>(new Set());
+  const [saving, setSaving] = useState(false);
+  const [elapsedSeconds, setElapsedSeconds] = useState(0);
+  const [practiceFeedback, setPracticeFeedback] = useState<Answer | null>(null);
+  const started = useRef(Date.now());
+  useEffect(() => {
+    const update = () => {
+      const began = attemptState.data?.started_at
+        ? new Date(attemptState.data.started_at).getTime()
+        : Date.now();
+      setElapsedSeconds(Math.max(0, Math.floor((Date.now() - began) / 1000)));
+    };
+    update();
+    const timer = window.setInterval(update, 1000);
+    return () => window.clearInterval(timer);
+  }, [attemptState.data?.started_at]);
+  useEffect(() => {
+    if (attemptState.data?.answers)
+      setAnswers(
+        Object.fromEntries(
+          attemptState.data.answers.map((answer: Answer) => [
+            answer.question_id,
+            answer.user_answer,
+          ]),
+        ),
+      );
+  }, [attemptState.data]);
+  const questions = examState.data?.questions || [];
+  const question = questions[index];
+  useEffect(() => setPracticeFeedback(null), [question?.id]);
+  const save = async (nextIndex?: number) => {
+    if (!question) return;
+    setSaving(true);
+    try {
+      const saved = await api.saveAnswer(attemptId, question.id, {
+        answer: answers[question.id] ?? "",
+        timeSpentSeconds: Math.round((Date.now() - started.current) / 1000),
+        marked: marked.has(question.id),
+      });
+      if (attemptState.data?.mode === "practice") setPracticeFeedback(saved);
+      started.current = Date.now();
+      if (nextIndex != null) setIndex(nextIndex);
+    } catch (reason) {
+      notify(
+        reason instanceof Error ? reason.message : "自动保存失败",
+        "error",
+      );
+    } finally {
+      setSaving(false);
+    }
+  };
+  const submit = async () => {
+    if (
+      !confirm(
+        `确认提交？仍有 ${questions.filter((q) => answers[q.id] == null || answers[q.id] === "").length} 道未作答。`,
+      )
+    )
+      return;
+    await save();
+    try {
+      const result = await api.submit(attemptId);
+      notify(
+        `考试已提交，客观题得分 ${result.score || 0}/${result.max_score || 0}`,
+      );
+      close();
+    } catch (reason) {
+      notify(reason instanceof Error ? reason.message : "提交失败", "error");
+    }
+  };
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      const target = event.target as HTMLElement | null;
+      if (target?.matches("input,textarea,select,[contenteditable=true]"))
+        return;
+      if (event.key === "ArrowLeft" && index > 0) void save(index - 1);
+      if (event.key === "ArrowRight" && index < questions.length - 1)
+        void save(index + 1);
+      if (event.key.toLowerCase() === "m" && question)
+        setMarked((value) => {
+          const next = new Set(value);
+          next.has(question.id)
+            ? next.delete(question.id)
+            : next.add(question.id);
+          return next;
+        });
+      const optionIndex = Number(event.key) - 1;
+      if (question?.options?.[optionIndex])
+        setAnswers((value) => ({
+          ...value,
+          [question.id]: question.options[optionIndex],
+        }));
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [index, question, questions.length, answers, marked]);
+  if (examState.loading || attemptState.loading)
+    return (
+      <div className="exam-loading">
+        <Loader2 className="spin" />
+        恢复考试进度
+      </div>
+    );
+  if (examState.error || attemptState.error || !question)
+    return (
+      <div className="exam-loading error">
+        {examState.error || attemptState.error || "试卷没有题目"}
+        <button onClick={close}>返回</button>
+      </div>
+    );
+  const sectionQuestions = questions.filter(
+    (item) => item.section_id === question.section_id,
+  );
+  const sectionIndex = sectionQuestions.findIndex(
+    (item) => item.id === question.id,
+  );
+  return (
+    <div className="exam-shell">
+      <header className="exam-header">
+        <button className="icon" onClick={close}>
+          <X />
+        </button>
+        <div>
+          <strong>{examState.data?.title}</strong>
+          <span>
+            {question.section_title} · {sectionIndex + 1}/
+            {sectionQuestions.length}
+          </span>
+        </div>
+        <div className="progress">
+          <i style={{ width: `${(100 * (index + 1)) / questions.length}%` }} />
+        </div>
+        <span className="exam-timer" title="剩余时间">
+          <Clock3 size={14} />
+          {formatClock(
+            Math.max(
+              0,
+              (examState.data?.duration_minutes || 180) * 60 - elapsedSeconds,
+            ),
+          )}
+        </span>
+        <span className="save-state">
+          {saving ? "正在保存…" : "已自动保存"}
+        </span>
+        <button className="submit" onClick={submit}>
+          提交考试
+        </button>
+      </header>
+      <div className="exam-body">
+        <aside className="question-nav">
+          {questions.map((item, i) => (
+            <button
+              key={item.id}
+              className={`${i === index ? "current" : ""} ${answers[item.id] != null && answers[item.id] !== "" ? "answered" : ""} ${marked.has(item.id) ? "marked" : ""}`}
+              onClick={() => void save(i)}
+            >
+              {i + 1}
+            </button>
+          ))}
+        </aside>
+        <main className="question-stage">
+          <div className="question-meta">
+            <span>{labelSkill(question.section_type)}</span>
+            <span>{question.difficulty}</span>
+            <span>{question.points} 分</span>
+          </div>
+          <h2>{question.prompt}</h2>
+          {question.section_type === "listening" && (
+            <Listening material={question.material || ""} />
+          )}{" "}
+          {question.section_type === "reading" && question.material && (
+            <article className="reading-material">{question.material}</article>
+          )}
+          <AnswerArea
+            question={question}
+            value={answers[question.id]}
+            onChange={(value) =>
+              setAnswers({ ...answers, [question.id]: value })
+            }
+            attemptId={attemptId}
+            notify={notify}
+          />
+          {practiceFeedback && practiceFeedback.is_correct != null && (
+            <div
+              className={`practice-feedback ${practiceFeedback.is_correct ? "correct" : "incorrect"}`}
+            >
+              <strong>
+                {practiceFeedback.is_correct ? "回答正确" : "回答错误"}
+              </strong>
+              <span>练习模式已即时判定；详细解析可在提交后查看。</span>
+            </div>
+          )}
+          <footer>
+            <button
+              disabled={index === 0 || saving}
+              onClick={() => void save(index - 1)}
+            >
+              <ChevronLeft />
+              上一题
+            </button>
+            <button
+              className={marked.has(question.id) ? "marked" : ""}
+              onClick={() =>
+                setMarked((value) => {
+                  const next = new Set(value);
+                  next.has(question.id)
+                    ? next.delete(question.id)
+                    : next.add(question.id);
+                  return next;
+                })
+              }
+            >
+              标记待检查
+            </button>
+            <button
+              className="primary"
+              disabled={saving}
+              onClick={() =>
+                index === questions.length - 1
+                  ? void submit()
+                  : void save(index + 1)
+              }
+            >
+              {index === questions.length - 1 ? "完成并提交" : "保存并下一题"}
+              <ChevronRight />
+            </button>
+          </footer>
+        </main>
       </div>
     </div>
   );
 }
 
-function dateLabel(date: Date) {
-  return formatBeijing(date, {
-    month: "long",
-    day: "numeric",
-    weekday: "short",
-  });
+function AnswerArea({
+  question,
+  value,
+  onChange,
+  attemptId,
+  notify,
+}: {
+  question: Question;
+  value: unknown;
+  onChange: (value: unknown) => void;
+  attemptId: string;
+  notify: (text: string, type?: "ok" | "error") => void;
+}) {
+  if (question.options?.length)
+    return (
+      <div className="options">
+        {question.options.map((option, index) => (
+          <button
+            className={value === option ? "selected" : ""}
+            key={option}
+            onClick={() => onChange(option)}
+          >
+            <span>{String.fromCharCode(65 + index)}</span>
+            {option}
+          </button>
+        ))}
+      </div>
+    );
+  if (question.section_type === "speaking")
+    return (
+      <SpeakingRecorder
+        question={question}
+        attemptId={attemptId}
+        notify={notify}
+        onChange={onChange}
+      />
+    );
+  return (
+    <textarea
+      className="long-answer"
+      value={String(value || "")}
+      onChange={(e) => onChange(e.target.value)}
+      placeholder={
+        question.section_type === "writing"
+          ? "在这里完成英文写作。系统会持续自动保存。"
+          : "输入你的答案；提交前不会显示参考答案。"
+      }
+    />
+  );
 }
-function formatShort(seconds: number) {
-  const hours = Math.floor(seconds / 3600),
-    minutes = Math.floor((seconds % 3600) / 60);
-  return hours ? `${hours}h ${minutes}m` : `${minutes}m`;
+
+function Listening({ material }: { material: string }) {
+  const [playing, setPlaying] = useState(false);
+  const [count, setCount] = useState(0);
+  const play = () => {
+    speechSynthesis.cancel();
+    const utterance = new SpeechSynthesisUtterance(material);
+    utterance.lang = "en-GB";
+    utterance.rate = 0.92;
+    utterance.onend = () => setPlaying(false);
+    speechSynthesis.speak(utterance);
+    setPlaying(true);
+    setCount(count + 1);
+  };
+  return (
+    <div className="listening">
+      <Headphones />
+      <div>
+        <strong>听力材料</strong>
+        <span>浏览器语音合成 · 已播放 {count} 次 · 完成该部分后才显示原文</span>
+      </div>
+      <button
+        onClick={() =>
+          playing ? (speechSynthesis.cancel(), setPlaying(false)) : play()
+        }
+      >
+        {playing ? <Pause /> : <Play />}
+        {playing ? "暂停" : "播放"}
+      </button>
+    </div>
+  );
 }
-function timeRange(entry: Entry) {
-  const format = (value: string) =>
-    formatBeijing(value, {
-      hour: "2-digit",
-      minute: "2-digit",
-    });
-  return `${format(entry.startedAt)}–${entry.endedAt ? format(entry.endedAt) : t("entries.running")}`;
-}
-function reportDateBounds(
-  range: "day" | "week" | "month" | "custom",
-  customFrom: string,
-  customTo: string,
-) {
-  if (range === "custom") return { from: customFrom, to: customTo };
-  const to = beijingDate();
-  if (range === "day") return { from: to, to };
-  if (range === "month") return { from: beijingMonthStart(to), to: beijingMonthEnd(to) };
-  return { from: beijingWeekStart(to), to: beijingWeekEnd(to) };
-}
-function downloadCsv(header: string[], rows: string[][], filename: string) {
-  const csv = createCsv(header, rows);
-  const url = URL.createObjectURL(new Blob([csv], { type: "text/csv;charset=utf-8" }));
-  const anchor = document.createElement("a");
-  anchor.href = url;
-  anchor.download = filename;
-  anchor.click();
-  URL.revokeObjectURL(url);
+function SpeakingRecorder({
+  question,
+  attemptId,
+  notify,
+  onChange,
+}: {
+  question: Question;
+  attemptId: string;
+  notify: (text: string, type?: "ok" | "error") => void;
+  onChange: (value: unknown) => void;
+}) {
+  const [recording, setRecording] = useState(false);
+  const [uploading, setUploading] = useState(false);
+  const recorder = useRef<MediaRecorder | null>(null);
+  const chunks = useRef<Blob[]>([]);
+  const began = useRef(0);
+  const start = async () => {
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      chunks.current = [];
+      const media = new MediaRecorder(stream);
+      media.ondataavailable = (e) => chunks.current.push(e.data);
+      media.onstop = async () => {
+        stream.getTracks().forEach((track) => track.stop());
+        const blob = new Blob(chunks.current, { type: media.mimeType });
+        setUploading(true);
+        try {
+          const bytes = new Uint8Array(await blob.arrayBuffer());
+          let binary = "";
+          for (let i = 0; i < bytes.length; i += 0x8000)
+            binary += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+          await api.recording(attemptId, {
+            questionId: question.id,
+            mimeType: media.mimeType,
+            audioBase64: btoa(binary),
+            durationSeconds: Math.max(
+              1,
+              Math.round((Date.now() - began.current) / 1000),
+            ),
+          });
+          onChange({ recorded: true, size: blob.size });
+          notify("口语录音已保存到服务器");
+        } catch (reason) {
+          notify(
+            reason instanceof Error ? reason.message : "录音上传失败",
+            "error",
+          );
+        } finally {
+          setUploading(false);
+        }
+      };
+      media.start();
+      recorder.current = media;
+      began.current = Date.now();
+      setRecording(true);
+    } catch {
+      notify("无法使用麦克风，请检查系统权限", "error");
+    }
+  };
+  return (
+    <div className="speaking">
+      <Mic />
+      <h3>录制口语回答</h3>
+      <p>{question.prompt}</p>
+      <button
+        disabled={uploading}
+        className={recording ? "danger" : "primary"}
+        onClick={() =>
+          recording
+            ? (recorder.current?.stop(), setRecording(false))
+            : void start()
+        }
+      >
+        {uploading ? (
+          <>
+            <Loader2 className="spin" />
+            正在保存
+          </>
+        ) : recording ? (
+          <>
+            <Pause />
+            停止录音
+          </>
+        ) : (
+          <>
+            <Mic />
+            开始录音
+          </>
+        )}
+      </button>
+      <small>
+        未配置可靠语音识别或发音评估时，系统只保存录音，不伪造自动评分。
+      </small>
+    </div>
+  );
 }

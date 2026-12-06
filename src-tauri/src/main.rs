@@ -1,1 +1,1 @@
-fn main() { desktop_time_tracker_lib::run() }
+fn main() { lingua_lab_lib::run(); }
