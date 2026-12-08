@@ -13,6 +13,7 @@ import {
   aiConfigured,
   analyzeVocabularyWithAI,
   evaluateAttemptWithAI,
+  getAvailableAIModels,
   generateExamWithAI,
 } from "./ai-service.js";
 import {
@@ -54,7 +55,24 @@ app.get(
     res.json({
       status: "ok",
       aiConfigured: aiConfigured(),
+      aiModels: {
+        examGeneration: process.env.AI_MODEL || null,
+        subjectiveEvaluation: process.env.AI_MODEL || null,
+        learningAnalytics: null,
+      },
       time: new Date().toISOString(),
+    });
+  }),
+);
+
+app.get(
+  "/api/ai/models",
+  asyncRoute(async (_req, res) => {
+    const models = await getAvailableAIModels();
+    res.json({
+      models,
+      defaultModel: process.env.AI_MODEL || null,
+      scope: "当前业务空间可用于文本生成的模型",
     });
   }),
 );
@@ -329,7 +347,11 @@ app.post(
   "/api/exams/generate",
   asyncRoute(async (req, res) => {
     const body = z
-      .object({ batchId: z.string().uuid(), title: z.string().min(1).max(200) })
+      .object({
+        batchId: z.string().uuid(),
+        title: z.string().min(1).max(200),
+        model: z.string().min(1).max(120).optional(),
+      })
       .parse(req.body);
     const words = await pool.query(
       `SELECT v.canonical_word word,v.core_meaning meaning FROM lingua_lab.vocabulary v JOIN lingua_lab.vocabulary_occurrences o ON o.vocabulary_id=v.id WHERE o.batch_id=$1 AND o.validation_status<>'rejected' GROUP BY v.id ORDER BY v.canonical_word`,
@@ -339,14 +361,19 @@ app.post(
       throw Object.assign(new Error("该批次没有可组卷的有效词汇"), {
         status: 400,
       });
-    const generated = await generateExamWithAI(pool, body.batchId, words.rows);
+    const generated = await generateExamWithAI(
+      pool,
+      body.batchId,
+      words.rows,
+      body.model,
+    );
     const examId = await tx((client) =>
       persistGeneratedExam(
         client,
         body.batchId,
         body.title,
         generated,
-        process.env.AI_MODEL!,
+        body.model || process.env.AI_MODEL!,
       ),
     );
     res.status(201).json({ id: examId });
@@ -357,7 +384,15 @@ app.get(
   "/api/exams",
   asyncRoute(async (_req, res) => {
     const result = await pool.query(
-      `SELECT e.*,b.label batch_label,a.id attempt_id,a.status attempt_status,a.score,a.max_score FROM lingua_lab.exams e JOIN lingua_lab.vocabulary_batches b ON b.id=e.batch_id LEFT JOIN LATERAL (SELECT * FROM lingua_lab.exam_attempts WHERE exam_id=e.id ORDER BY started_at DESC LIMIT 1) a ON true ORDER BY e.created_at DESC`,
+      `SELECT e.*,b.label batch_label,
+        coalesce(jsonb_agg(to_jsonb(a) ORDER BY a.started_at DESC)
+          FILTER (WHERE a.id IS NOT NULL),'[]'::jsonb) attempts,
+        count(a.id)::int attempt_count
+      FROM lingua_lab.exams e
+      JOIN lingua_lab.vocabulary_batches b ON b.id=e.batch_id
+      LEFT JOIN lingua_lab.exam_attempts a ON a.exam_id=e.id
+      GROUP BY e.id,b.label
+      ORDER BY e.created_at DESC`,
     );
     res.json(result.rows);
   }),
@@ -367,7 +402,8 @@ app.get(
   "/api/exams/:id",
   asyncRoute(async (req, res) => {
     const exam = await pool.query(
-      "SELECT * FROM lingua_lab.exams WHERE id=$1",
+      `SELECT e.*,b.label batch_label FROM lingua_lab.exams e
+      JOIN lingua_lab.vocabulary_batches b ON b.id=e.batch_id WHERE e.id=$1`,
       [req.params.id],
     );
     if (!exam.rowCount)
@@ -619,6 +655,9 @@ app.post(
 app.post(
   "/api/attempts/:id/evaluate",
   asyncRoute(async (req, res) => {
+    const body = z
+      .object({ model: z.string().min(1).max(120).optional() })
+      .parse(req.body || {});
     const attempt = await pool.query(
       "SELECT * FROM lingua_lab.exam_attempts WHERE id=$1 AND status='scored'",
       [req.params.id],
@@ -649,6 +688,7 @@ app.post(
       pool,
       String(req.params.id),
       items,
+      body.model,
     );
     const byId = new Map(items.map((item) => [item.questionId, item]));
     if (
@@ -676,13 +716,13 @@ app.post(
               answer.rows[0].id,
               item.dimensions,
               item.feedback,
-              process.env.AI_MODEL!,
+              evaluation.model,
             ],
           );
       }
       await client.query(
         `INSERT INTO lingua_lab.ai_feedback(attempt_id,feedback_type,content,model_name,prompt_version) VALUES($1,'learning_report',$2,$3,'lingua-subjective-evaluation-v1')`,
-        [req.params.id, evaluation.report, process.env.AI_MODEL!],
+        [req.params.id, evaluation.report, evaluation.model],
       );
       const totals = await client.query(
         `SELECT coalesce(sum(a.score),0)::numeric score,coalesce(sum(q.points),0)::numeric max_score FROM lingua_lab.questions q JOIN lingua_lab.exam_sections s ON s.id=q.section_id LEFT JOIN lingua_lab.answer_records a ON a.question_id=q.id AND a.attempt_id=$1 WHERE s.exam_id=$2`,

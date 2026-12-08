@@ -632,17 +632,61 @@ td input {
 .generator-form input {
   width: 100%;
 }
-.exam-list {
+.model-line {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  margin-top: 12px;
+  color: var(--green2);
+  font-size: 10px;
+}
+.model-select {
+  display: grid;
+  gap: 5px;
+  color: var(--muted);
+  font-size: 10px;
+}
+.model-select select {
+  width: 100%;
+}
+.inline-error {
+  color: var(--red);
+}
+.exam-library {
   display: flex;
   flex-direction: column;
   gap: 10px;
 }
-.exam-list > article {
+.library-heading {
+  display: flex;
+  align-items: flex-end;
+  justify-content: space-between;
+  padding: 8px 2px 12px;
+}
+.library-heading h2 {
+  font-family: Georgia, "Songti SC", serif;
+  font-size: 23px;
+  font-weight: 500;
+  margin: 6px 0 3px;
+}
+.library-heading p {
+  color: var(--muted);
+  font-size: 10px;
+  margin: 0;
+}
+.library-heading > strong {
+  font-family: Georgia, serif;
+  font-size: 24px;
+  color: var(--green2);
+}
+.exam-record {
+  background: #fff;
+  border: 1px solid var(--line);
+}
+.exam-record-main {
   display: flex;
   align-items: center;
   gap: 16px;
-  background: #fff;
-  border: 1px solid var(--line);
   padding: 18px;
 }
 .exam-icon {
@@ -695,6 +739,139 @@ td input {
 .exam-score span {
   font-size: 8px;
   color: var(--muted);
+}
+.attempt-history {
+  border-top: 1px solid var(--line);
+  background: #fafaf7;
+  padding: 10px 18px 14px 80px;
+}
+.attempt-history-title,
+.attempt-row {
+  display: grid;
+  grid-template-columns: minmax(130px, 1.1fr) minmax(140px, 1fr) 74px 70px 74px;
+  gap: 12px;
+  align-items: center;
+}
+.attempt-history-title {
+  display: flex;
+  justify-content: space-between;
+  padding: 3px 0 8px;
+  font-size: 10px;
+}
+.attempt-history-title span,
+.attempt-row time,
+.no-attempts {
+  color: var(--muted);
+  font-size: 9px;
+}
+.attempt-row {
+  min-height: 38px;
+  border-top: 1px solid #e8e9e5;
+  font-size: 10px;
+}
+.attempt-row em {
+  font-style: normal;
+}
+.attempt-row button {
+  border: 1px solid var(--line);
+  background: #fff;
+  border-radius: 4px;
+  padding: 6px 9px;
+  font-size: 9px;
+}
+.attempt-status.in_progress {
+  color: var(--amber);
+}
+.attempt-status.scored {
+  color: var(--green2);
+}
+.no-attempts {
+  margin: 4px 0 0;
+}
+.preview-shell {
+  min-height: 100vh;
+  background: var(--cream);
+  padding: 28px 44px 60px;
+}
+.preview-header {
+  max-width: 1100px;
+  margin: 0 auto 24px;
+  display: flex;
+  align-items: center;
+  gap: 18px;
+  border-bottom: 1px solid var(--line);
+  padding-bottom: 22px;
+}
+.preview-header h1 {
+  margin: 4px 0;
+  font-family: Georgia, "Songti SC", serif;
+  font-weight: 500;
+}
+.preview-header p,
+.preview-note {
+  color: var(--muted);
+  font-size: 10px;
+}
+.preview-note {
+  margin-left: auto;
+  border: 1px solid var(--line);
+  padding: 8px 10px;
+  background: #fff;
+}
+.preview-sections {
+  max-width: 1100px;
+  margin: auto;
+  display: grid;
+  gap: 18px;
+}
+.preview-sections > section {
+  background: #fff;
+  border: 1px solid var(--line);
+  padding: 22px;
+}
+.preview-section-title {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  border-bottom: 1px solid var(--line);
+  padding-bottom: 14px;
+}
+.preview-section-title > span {
+  font-family: Georgia, serif;
+  color: var(--green2);
+}
+.preview-section-title h2 {
+  margin: 0;
+  font-size: 18px;
+}
+.preview-section-title em {
+  margin-left: auto;
+  color: var(--muted);
+  font-size: 10px;
+  font-style: normal;
+}
+.preview-sections article {
+  display: grid;
+  grid-template-columns: 30px 1fr 50px;
+  gap: 12px;
+  padding: 16px 4px;
+  border-bottom: 1px solid #ecece8;
+}
+.preview-sections article h3 {
+  font-size: 13px;
+  margin: 0 0 8px;
+}
+.preview-sections article p,
+.preview-sections article ol {
+  font-size: 11px;
+  color: var(--muted);
+  line-height: 1.7;
+  white-space: pre-wrap;
+}
+.preview-sections article > span {
+  color: var(--muted);
+  font-size: 9px;
+  text-align: right;
 }
 .mistake-list article {
   display: flex;
@@ -768,6 +945,23 @@ td input {
   font-family: Georgia;
   font-size: 25px;
   margin-top: 10px;
+}
+.analytics-provenance {
+  display: flex;
+  align-items: center;
+  gap: 24px;
+}
+.analytics-provenance > div {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex: 1;
+}
+.analytics-provenance > div > svg {
+  color: var(--green2);
+}
+.analytics-provenance .model-select {
+  min-width: 360px;
 }
 .settings-grid {
   display: grid;
@@ -1099,6 +1293,21 @@ td input {
   display: flex;
   align-items: center;
   gap: 18px;
+}
+.review-ai-controls {
+  display: flex;
+  align-items: flex-end;
+  gap: 8px;
+}
+.review-ai-controls label {
+  display: grid;
+  gap: 4px;
+  color: var(--muted);
+  font-size: 9px;
+}
+.review-ai-controls select {
+  min-width: 220px;
+  padding: 8px;
 }
 .review-header h1 {
   margin: 4px 0 0;

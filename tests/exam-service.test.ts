@@ -2,7 +2,10 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
   attemptEvaluationSchema,
+  filterChatModels,
   generatedExamSchema,
+  normalizeGeneratedExamPayload,
+  providerError,
   vocabularyAnalysisSchema,
 } from "../server/ai-service.js";
 import { normalizeAnswer, objectiveScore } from "../server/exam-service.js";
@@ -102,4 +105,79 @@ test("AI exam schema requires all six section types at minimum", () => {
   assert.throws(() =>
     generatedExamSchema.parse({ sections: [section("vocabulary")] }),
   );
+});
+
+test("AI exam normalization accepts common provider field aliases", () => {
+  const result = generatedExamSchema.parse(
+    normalizeGeneratedExamPayload({
+      sections: [
+        "词汇",
+        "阅读",
+        "听力",
+        "翻译",
+        "口语",
+        "写作",
+      ].map((title, index) => ({
+        sectionType: title,
+        title,
+        items: [
+          {
+            questionType: "input",
+            question: `Question ${index + 1}`,
+            choices: index === 0 ? ["A", "B"] : undefined,
+            answer: index === 0 ? "A" : null,
+            targetWords: "plain",
+            score: 2,
+            rubric: index === 5 ? "语法和表达准确" : null,
+          },
+        ],
+      })),
+    }),
+  );
+  assert.equal(result.sections[0].type, "vocabulary");
+  assert.equal(result.sections[0].questions[0].prompt, "Question 1");
+  assert.deepEqual(result.sections[0].questions[0].vocabulary, ["plain"]);
+  assert.equal(result.sections[5].type, "writing");
+  assert.deepEqual(result.sections[5].questions[0].rubric, {
+    criteria: "语法和表达准确",
+  });
+});
+
+test("model catalog keeps text models and excludes incompatible modalities", () => {
+  assert.deepEqual(
+    filterChatModels([
+      "qwen-plus",
+      "qwen3.5-flash",
+      "qwen-image-2.0",
+      "qwen-audio-3.0-asr-flash",
+      "qwen3.7-text-embedding",
+      "qwen3.7-text-rerank",
+    ]),
+    ["qwen-plus", "qwen3.5-flash"],
+  );
+});
+
+test("provider errors distinguish quota, unavailable model and rate limits", async () => {
+  const quota = (await providerError(
+    new Response(
+      JSON.stringify({ error: { message: "insufficient quota balance" } }),
+      { status: 429 },
+    ),
+  )) as Error & { code?: string };
+  assert.equal(quota.code, "MODEL_QUOTA_EXCEEDED");
+  assert.match(quota.message, /额度不足/);
+
+  const unavailable = (await providerError(
+    new Response(JSON.stringify({ error: { message: "model not found" } }), {
+      status: 404,
+    }),
+  )) as Error & { code?: string };
+  assert.equal(unavailable.code, "MODEL_NOT_AVAILABLE");
+
+  const limited = (await providerError(
+    new Response(JSON.stringify({ error: { message: "too many requests" } }), {
+      status: 429,
+    }),
+  )) as Error & { code?: string };
+  assert.equal(limited.code, "MODEL_RATE_LIMITED");
 });

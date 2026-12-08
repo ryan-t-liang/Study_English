@@ -41,7 +41,11 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
 
 export const api = {
   base,
-  health: () => request<{ status: string; aiConfigured: boolean }>("/health"),
+  health: () => request<import("../types").Health>("/health"),
+  models: () =>
+    request<{ models: string[]; defaultModel: string; scope: string }>(
+      "/api/ai/models",
+    ),
   dashboard: () => request<import("../types").Dashboard>("/api/dashboard"),
   batches: () => request<import("../types").Batch[]>("/api/batches"),
   preview: (body: unknown) =>
@@ -66,10 +70,10 @@ export const api = {
       `/api/vocabulary?search=${encodeURIComponent(search)}&page=${page}`,
     ),
   exams: () => request<import("../types").Exam[]>("/api/exams"),
-  generateExam: (batchId: string, title: string) =>
+  generateExam: (batchId: string, title: string, model: string) =>
     request<{ id: string }>("/api/exams/generate", {
       method: "POST",
-      body: JSON.stringify({ batchId, title }),
+      body: JSON.stringify({ batchId, title, model }),
     }),
   exam: (id: string) =>
     request<import("../types").ExamDetail>(`/api/exams/${id}`),
@@ -107,10 +111,10 @@ export const api = {
       method: "POST",
       body: "{}",
     }),
-  evaluate: (attemptId: string) =>
-    request<{ evaluations: unknown[]; report: unknown }>(
+  evaluate: (attemptId: string, model: string) =>
+    request<{ evaluations: unknown[]; report: unknown; model: string }>(
       `/api/attempts/${attemptId}/evaluate`,
-      { method: "POST", body: "{}" },
+      { method: "POST", body: JSON.stringify({ model }) },
     ),
   feedback: (attemptId: string) =>
     request<

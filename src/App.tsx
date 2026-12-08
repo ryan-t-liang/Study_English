@@ -58,6 +58,7 @@ export default function App() {
     attemptId: string;
   } | null>(null);
   const [reviewAttemptId, setReviewAttemptId] = useState<string | null>(null);
+  const [previewExamId, setPreviewExamId] = useState<string | null>(null);
   const [toast, setToast] = useState<{
     type: "ok" | "error";
     text: string;
@@ -83,6 +84,13 @@ export default function App() {
         attemptId={reviewAttemptId}
         close={() => setReviewAttemptId(null)}
         notify={notify}
+      />
+    );
+  if (previewExamId)
+    return (
+      <ExamPreview
+        examId={previewExamId}
+        close={() => setPreviewExamId(null)}
       />
     );
   return (
@@ -119,6 +127,7 @@ export default function App() {
           notify={notify}
           startExam={setExamSession}
           reviewAttempt={setReviewAttemptId}
+          previewExam={setPreviewExamId}
         />
       </main>
       {toast && (
@@ -166,11 +175,13 @@ function PageContent({
   notify,
   startExam,
   reviewAttempt,
+  previewExam,
 }: {
   page: Page;
   notify: (text: string, type?: "ok" | "error") => void;
   startExam: (value: { examId: string; attemptId: string }) => void;
   reviewAttempt: (attemptId: string) => void;
+  previewExam: (examId: string) => void;
 }) {
   if (page === "dashboard")
     return <DashboardView startExam={startExam} notify={notify} />;
@@ -181,6 +192,7 @@ function PageContent({
       <ExamCenter
         startExam={startExam}
         reviewAttempt={reviewAttempt}
+        previewExam={previewExam}
         notify={notify}
       />
     );
@@ -208,6 +220,43 @@ function useLoad<T>(loader: () => Promise<T>, deps: unknown[] = []) {
   }, [load]);
   return { data, error, loading, reload: load };
 }
+
+type ModelCatalog = {
+  models: string[];
+  defaultModel: string;
+  scope: string;
+};
+
+function useModelPreference(key: string, catalog: ModelCatalog | null) {
+  const [model, setModelState] = useState(
+    () => window.localStorage.getItem(key) || "",
+  );
+  useEffect(() => {
+    if (!catalog?.models.length) return;
+    if (model && catalog.models.includes(model)) return;
+    const next = catalog.defaultModel || catalog.models[0];
+    setModelState(next);
+    window.localStorage.setItem(key, next);
+  }, [catalog, key, model]);
+  const setModel = (next: string) => {
+    setModelState(next);
+    window.localStorage.setItem(key, next);
+  };
+  return [model, setModel] as const;
+}
+
+function formatShanghai(value: string) {
+  return new Intl.DateTimeFormat("zh-CN", {
+    timeZone: "Asia/Shanghai",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    hour12: false,
+  }).format(new Date(value));
+}
+
 function State({
   loading,
   error,
@@ -734,21 +783,28 @@ function VocabularyView() {
 function ExamCenter({
   startExam,
   reviewAttempt,
+  previewExam,
   notify,
 }: {
   startExam: (value: { examId: string; attemptId: string }) => void;
   reviewAttempt: (attemptId: string) => void;
+  previewExam: (examId: string) => void;
   notify: (text: string, type?: "ok" | "error") => void;
 }) {
   const exams = useLoad<Exam[]>(api.exams);
   const batches = useLoad<Batch[]>(api.batches);
+  const models = useLoad<ModelCatalog>(api.models);
+  const [selectedModel, setSelectedModel] = useModelPreference(
+    "lingua-exam-model",
+    models.data,
+  );
   const [batchId, setBatchId] = useState("");
   const [title, setTitle] = useState("本周综合英语能力考试");
   const [busy, setBusy] = useState(false);
   const generate = async () => {
     setBusy(true);
     try {
-      await api.generateExam(batchId, title);
+      await api.generateExam(batchId, title, selectedModel);
       notify("考试生成完成，覆盖率已验证为 100%");
       await exams.reload();
     } catch (reason) {
@@ -759,9 +815,12 @@ function ExamCenter({
   };
   const enter = async (exam: Exam, mode: "exam" | "practice") => {
     try {
+      const running = exam.attempts.find(
+        (attempt) => attempt.status === "in_progress",
+      );
       const attempt =
-        exam.attempt_id && exam.attempt_status === "in_progress"
-          ? { id: exam.attempt_id }
+        running
+          ? running
           : await api.startAttempt(exam.id, mode);
       startExam({ examId: exam.id, attemptId: attempt.id! });
     } catch (reason) {
@@ -780,8 +839,30 @@ function ExamCenter({
           <p>
             生成前执行质量检查和覆盖映射；只有每个有效词均已关联题目时才能发布。
           </p>
+          <div className="model-line">
+            <Brain size={14} />
+            组卷模型：
+            <strong>
+              {selectedModel || "正在读取可用模型"}
+            </strong>
+          </div>
         </div>
         <div className="generator-form">
+          <label className="model-select">
+            <span>组卷模型（当前业务空间可用文本模型）</span>
+            <select
+              value={selectedModel}
+              disabled={models.loading || !models.data?.models.length}
+              onChange={(event) => setSelectedModel(event.target.value)}
+            >
+              {models.data?.models.map((model) => (
+                <option value={model} key={model}>
+                  {model}
+                </option>
+              ))}
+            </select>
+          </label>
+          {models.error && <small className="inline-error">{models.error}</small>}
           <select value={batchId} onChange={(e) => setBatchId(e.target.value)}>
             <option value="">选择词汇批次</option>
             {batches.data?.map((batch) => (
@@ -793,7 +874,7 @@ function ExamCenter({
           <input value={title} onChange={(e) => setTitle(e.target.value)} />
           <button
             className="primary"
-            disabled={!batchId || busy}
+            disabled={!batchId || !selectedModel || busy}
             onClick={generate}
           >
             {busy ? <Loader2 className="spin" /> : <Sparkles />}生成考试
@@ -801,56 +882,178 @@ function ExamCenter({
         </div>
       </section>
       <State loading={exams.loading} error={exams.error}>
-        <section className="exam-list">
-          {exams.data?.map((exam) => (
-            <article key={exam.id}>
-              <div className="exam-icon">
-                <BookOpen />
-              </div>
-              <div className="exam-info">
-                <div>
-                  <span className="badge">{exam.batch_label}</span>
-                  <span className={`badge ${exam.status}`}>{exam.status}</span>
+        <section className="exam-library">
+          <div className="library-heading">
+            <div>
+              <span className="eyebrow">GENERATED QUESTION BANK</span>
+              <h2>已生成题库</h2>
+              <p>每张试卷永久保留；重复作答会新建记录，不覆盖历史成绩。</p>
+            </div>
+            <strong>{exams.data?.length || 0} 套</strong>
+          </div>
+          {exams.data?.map((exam) => {
+            const running = exam.attempts.find(
+              (attempt) => attempt.status === "in_progress",
+            );
+            return (
+              <article className="exam-record" key={exam.id}>
+                <div className="exam-record-main">
+                  <div className="exam-icon">
+                    <BookOpen />
+                  </div>
+                  <div className="exam-info">
+                    <div>
+                      <span className="badge">{exam.batch_label}</span>
+                      <span className={`badge ${exam.status}`}>
+                        {exam.status}
+                      </span>
+                    </div>
+                    <h3>{exam.title}</h3>
+                    <p>
+                      生成于 {formatShanghai(exam.created_at)} · 模型 {" "}
+                      {exam.generated_by || "未记录"} · 词汇覆盖 {" "}
+                      {exam.coverage_verified}/{exam.coverage_total}
+                    </p>
+                  </div>
+                  <div className="exam-actions">
+                    <button onClick={() => previewExam(exam.id)}>
+                      <BookOpen size={14} />查看题库
+                    </button>
+                    <button onClick={() => enter(exam, "practice")}>
+                      练习模式
+                    </button>
+                    <button
+                      className="primary"
+                      onClick={() => enter(exam, "exam")}
+                    >
+                      {running
+                        ? "继续作答"
+                        : exam.attempt_count > 0
+                          ? "重新考试"
+                          : "开始考试"}
+                    </button>
+                  </div>
                 </div>
-                <h3>{exam.title}</h3>
-                <p>
-                  词汇覆盖 {exam.coverage_verified}/{exam.coverage_total} ·{" "}
-                  {exam.coverage_total &&
-                  exam.coverage_verified === exam.coverage_total
-                    ? "已验证 100%"
-                    : "尚未完成"}
-                </p>
-              </div>
-              {exam.score != null && (
-                <div className="exam-score">
-                  <strong>
-                    {Math.round(
-                      (100 * Number(exam.score)) /
-                        Math.max(1, Number(exam.max_score)),
-                    )}
-                  </strong>
-                  <span>得分</span>
+                <div className="attempt-history">
+                  <div className="attempt-history-title">
+                    <strong>作答记录</strong>
+                    <span>{exam.attempt_count} 次</span>
+                  </div>
+                  {exam.attempts.map((attempt, index) => (
+                    <div className="attempt-row" key={attempt.id}>
+                      <span>
+                        第 {exam.attempts.length - index} 次 · {" "}
+                        {attempt.mode === "practice" ? "练习" : "考试"}
+                      </span>
+                      <time>{formatShanghai(attempt.started_at)}</time>
+                      <em className={`attempt-status ${attempt.status}`}>
+                        {attempt.status === "in_progress"
+                          ? "进行中"
+                          : attempt.status === "scored"
+                            ? "已完成"
+                            : "已提交"}
+                      </em>
+                      <strong>
+                        {attempt.score == null
+                          ? "—"
+                          : `${Number(attempt.score)}/${Number(attempt.max_score || 0)}`}
+                      </strong>
+                      {attempt.status === "in_progress" ? (
+                        <button
+                          onClick={() =>
+                            startExam({
+                              examId: exam.id,
+                              attemptId: attempt.id,
+                            })
+                          }
+                        >
+                          继续
+                        </button>
+                      ) : (
+                        <button onClick={() => reviewAttempt(attempt.id)}>
+                          查看记录
+                        </button>
+                      )}
+                    </div>
+                  ))}
+                  {!exam.attempts.length && (
+                    <p className="no-attempts">尚无作答记录</p>
+                  )}
                 </div>
-              )}
-              <div className="exam-actions">
-                {exam.attempt_id && exam.attempt_status === "scored" && (
-                  <button onClick={() => reviewAttempt(exam.attempt_id!)}>
-                    查看解析
-                  </button>
-                )}
-                <button onClick={() => enter(exam, "practice")}>
-                  练习模式
-                </button>
-                <button className="primary" onClick={() => enter(exam, "exam")}>
-                  {exam.attempt_status === "in_progress" ? "继续" : "考试模式"}
-                </button>
-              </div>
-            </article>
-          ))}
+              </article>
+            );
+          })}
           {!exams.data?.length && (
             <Empty text="尚未生成考试；未配置 AI 时系统会明确提示，不会创建伪考试" />
           )}
         </section>
+      </State>
+    </div>
+  );
+}
+
+function ExamPreview({ examId, close }: { examId: string; close: () => void }) {
+  const state = useLoad<ExamDetail>(() => api.exam(examId), [examId]);
+  const sections = useMemo(() => {
+    const grouped = new Map<string, { title: string; questions: Question[] }>();
+    for (const question of state.data?.questions || []) {
+      const current = grouped.get(question.section_id) || {
+        title: question.section_title,
+        questions: [],
+      };
+      current.questions.push(question);
+      grouped.set(question.section_id, current);
+    }
+    return [...grouped.values()];
+  }, [state.data]);
+  return (
+    <div className="preview-shell">
+      <header className="preview-header">
+        <button className="icon" onClick={close}>
+          <ChevronLeft />
+        </button>
+        <div>
+          <span className="eyebrow">QUESTION BANK PREVIEW</span>
+          <h1>{state.data?.title || "题库预览"}</h1>
+          {state.data && (
+            <p>
+              生成模型 {state.data.generated_by || "未记录"} · {" "}
+              {state.data.questions.length} 道题 · 覆盖 {" "}
+              {state.data.coverage_verified}/{state.data.coverage_total}
+            </p>
+          )}
+        </div>
+        <span className="preview-note">预览不显示参考答案</span>
+      </header>
+      <State loading={state.loading} error={state.error}>
+        <main className="preview-sections">
+          {sections.map((section, sectionIndex) => (
+            <section key={`${section.title}-${sectionIndex}`}>
+              <div className="preview-section-title">
+                <span>{String(sectionIndex + 1).padStart(2, "0")}</span>
+                <h2>{section.title}</h2>
+                <em>{section.questions.length} 题</em>
+              </div>
+              {section.questions.map((question, questionIndex) => (
+                <article key={question.id}>
+                  <strong>{questionIndex + 1}</strong>
+                  <div>
+                    <h3>{question.prompt}</h3>
+                    {question.material && <p>{question.material}</p>}
+                    {question.options?.length ? (
+                      <ol type="A">
+                        {question.options.map((option) => (
+                          <li key={option}>{option}</li>
+                        ))}
+                      </ol>
+                    ) : null}
+                  </div>
+                  <span>{question.points} 分</span>
+                </article>
+              ))}
+            </section>
+          ))}
+        </main>
       </State>
     </div>
   );
@@ -867,13 +1070,18 @@ function ReviewPanel({
 }) {
   const state = useLoad(() => api.results(attemptId), [attemptId]);
   const feedback = useLoad(() => api.feedback(attemptId), [attemptId]);
+  const models = useLoad<ModelCatalog>(api.models);
+  const [selectedModel, setSelectedModel] = useModelPreference(
+    "lingua-analysis-model",
+    models.data,
+  );
   const [evaluating, setEvaluating] = useState(false);
   const evaluate = async () => {
     setEvaluating(true);
     try {
-      await api.evaluate(attemptId);
+      const result = await api.evaluate(attemptId, selectedModel);
       await Promise.all([state.reload(), feedback.reload()]);
-      notify("AI 主观题批改与学习建议已保存");
+      notify(`AI 主观题批改与学习建议已保存 · ${result.model}`);
     } catch (reason) {
       notify(reason instanceof Error ? reason.message : "AI 批改失败", "error");
     } finally {
@@ -907,10 +1115,30 @@ function ReviewPanel({
             <span>/ {Number(state.data.attempt.max_score || 0)} 客观题分</span>
           </div>
         )}
-        <button className="primary" disabled={evaluating} onClick={evaluate}>
-          {evaluating ? <Loader2 className="spin" /> : <Sparkles />}
-          AI 批改主观题
-        </button>
+        <div className="review-ai-controls">
+          <label>
+            <span>批改与学习建议模型</span>
+            <select
+              value={selectedModel}
+              disabled={models.loading || evaluating}
+              onChange={(event) => setSelectedModel(event.target.value)}
+            >
+              {models.data?.models.map((model) => (
+                <option value={model} key={model}>
+                  {model}
+                </option>
+              ))}
+            </select>
+          </label>
+          <button
+            className="primary"
+            disabled={evaluating || !selectedModel}
+            onClick={evaluate}
+          >
+            {evaluating ? <Loader2 className="spin" /> : <Sparkles />}
+            AI 批改主观题
+          </button>
+        </div>
       </header>
       <State loading={state.loading} error={state.error}>
         <main className="review-list">
@@ -918,6 +1146,12 @@ function ReviewPanel({
             <section className="review-report">
               <span className="eyebrow">PERSONALIZED REVIEW</span>
               <h2>本次学习建议</h2>
+              <p className="model-line">
+                生成模型：
+                {feedback.data?.find(
+                  (item) => item.feedback_type === "learning_report",
+                )?.model_name || "未记录"}
+              </p>
               <p>{report.summary}</p>
               <div>
                 <article>
@@ -1063,9 +1297,39 @@ function MistakesView() {
 }
 function AnalyticsView() {
   const state = useLoad<Analytics>(api.analytics);
+  const models = useLoad<ModelCatalog>(api.models);
+  const [selectedModel, setSelectedModel] = useModelPreference(
+    "lingua-analysis-model",
+    models.data,
+  );
   return (
     <State loading={state.loading} error={state.error}>
       <div className="analytics-grid">
+        <section className="panel span-3 analytics-provenance">
+          <div>
+            <Brain />
+            <div>
+              <h3>学习分析计算方式</h3>
+              <p>
+                成绩、趋势和掌握度由 PostgreSQL 根据真实作答记录计算，不调用大模型。
+              </p>
+            </div>
+          </div>
+          <label className="model-select">
+            <span>主观题批改与个性化学习建议模型</span>
+            <select
+              value={selectedModel}
+              disabled={models.loading || !models.data?.models.length}
+              onChange={(event) => setSelectedModel(event.target.value)}
+            >
+              {models.data?.models.map((model) => (
+                <option value={model} key={model}>
+                  {model}
+                </option>
+              ))}
+            </select>
+          </label>
+        </section>
         <Metric
           label="已完成考试"
           value={state.data?.summary.attempts || 0}
@@ -1139,7 +1403,7 @@ function SettingsView() {
             <h3>AI 服务</h3>
             <p>
               {state.data?.aiConfigured
-                ? "已配置，可进行组卷和主观题评估"
+                ? `已配置 · 默认模型 ${state.data.aiModels.examGeneration || "未指定"}`
                 : "尚未配置；系统不会伪造 AI 结果"}
             </p>
           </div>
@@ -1173,6 +1437,11 @@ function SettingsView() {
           <h3>隐私与能力边界</h3>
           <ul>
             <li>AI Key 仅在服务端环境变量中保存。</li>
+            <li>
+              组卷与主观题批改默认使用 {state.data?.aiModels.examGeneration || "未配置"}
+              ，可在对应页面从当前业务空间可用模型中手动切换。
+            </li>
+            <li>学习分析中的成绩、趋势和掌握度由数据库计算，不调用大模型。</li>
             <li>
               口语录音保存到服务端 DATA_DIR；未配置可靠
               STT/发音评估时不生成虚假分数。

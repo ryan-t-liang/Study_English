@@ -68,10 +68,11 @@ export type Exam = {
   batch_label: string;
   coverage_total: number;
   coverage_verified: number;
-  attempt_id?: string;
-  attempt_status?: string;
-  score?: number;
-  max_score?: number;
+  generated_by?: string;
+  created_at: string;
+  published_at?: string;
+  attempt_count: number;
+  attempts: Attempt[];
 };
 export type Question = {
   id: string;
@@ -86,6 +87,7 @@ export type Question = {
   section_id: string;
   section_type: string;
   section_title: string;
+  section_position: number;
   instructions: string;
 };
 export type ExamDetail = Exam & {
@@ -102,6 +104,8 @@ export type Attempt = {
   score?: number;
   max_score?: number;
   started_at: string;
+  submitted_at?: string;
+  time_spent_seconds: number;
 };
 export type Answer = {
   id: string;
@@ -121,4 +125,14 @@ export type Analytics = {
   }>;
   trend: Array<{ week: string; score: number }>;
   mastery: Array<{ mastery_status: string; count: number }>;
+};
+
+export type Health = {
+  status: string;
+  aiConfigured: boolean;
+  aiModels: {
+    examGeneration: string | null;
+    subjectiveEvaluation: string | null;
+    learningAnalytics: null;
+  };
 };

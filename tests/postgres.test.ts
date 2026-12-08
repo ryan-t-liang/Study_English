@@ -106,6 +106,21 @@ test(
         [attempt.rows[0].id],
       );
       assert.deepEqual(answer.rows[0], { count: 1, attempts: 2, correct: 1 });
+      await client.query(
+        "UPDATE lingua_lab.exam_attempts SET status='scored',submitted_at=clock_timestamp() WHERE id=$1",
+        [attempt.rows[0].id],
+      );
+      await client.query(
+        "INSERT INTO lingua_lab.exam_attempts(exam_id,mode,status,submitted_at) VALUES($1,'practice','scored',clock_timestamp())",
+        [examId],
+      );
+      const history = await client.query(
+        `SELECT count(*)::int count,array_agg(mode ORDER BY started_at) modes
+        FROM lingua_lab.exam_attempts WHERE exam_id=$1`,
+        [examId],
+      );
+      assert.equal(history.rows[0].count, 2);
+      assert.deepEqual(history.rows[0].modes.sort(), ["exam", "practice"]);
       await client.query("ROLLBACK");
     } finally {
       client.release();
